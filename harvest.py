@@ -171,24 +171,28 @@ def write_tsv(rows, path):
         writer.writerows(rows)
 
 
-def retry_after(value, minimum):
+def retry_after(value):
+    """Seconds a Retry-After header asks for (delta or HTTP date), else None."""
     if value is None:
         return None
     if value.isascii() and value.isdecimal():
-        return max(minimum, int(value))
+        return int(value)
     try:
         retry_at = parsedate_to_datetime(value).astimezone(timezone.utc)
     except (ValueError, TypeError, OverflowError):
         return None
-    return max(minimum, (retry_at - datetime.now(timezone.utc)).total_seconds())
+    return (retry_at - datetime.now(timezone.utc)).total_seconds()
 
 
 def busy_wait(exc, delay):
-    """Seconds a 429/503 with Retry-After asks us to wait (capped), else None."""
+    """Seconds to wait after a 429/503 with Retry-After, else None.
+
+    The configured delay is the minimum; the server's request is capped.
+    """
     if isinstance(exc, HTTPError) and exc.code in (429, 503) and exc.headers:
-        wait = retry_after(exc.headers.get("Retry-After"), delay)
-        if wait is not None:
-            return min(wait, MAX_RETRY_AFTER_S)
+        asked = retry_after(exc.headers.get("Retry-After"))
+        if asked is not None:
+            return max(delay, min(asked, MAX_RETRY_AFTER_S))
     return None
 
 
@@ -207,7 +211,9 @@ def fetch_page(url, fetch, sleep, delay):
                 busy += 1
             else:
                 # Any other error, including a 429/503 without a usable Retry-After,
-                # is retried after the normal delay, at most RETRIES times.
+                # is retried after the normal delay, at most RETRIES times. It also ends
+                # the run of consecutive busy answers.
+                busy = 0
                 if failures >= RETRIES:
                     raise
                 failures += 1

@@ -178,6 +178,26 @@ class Harvest(unittest.TestCase):
         self.assertEqual(len(calls), MAX_BUSY_RETRIES + 1)
         self.assertEqual(sleeps, [20] * MAX_BUSY_RETRIES)
 
+    def test_an_ordinary_error_restarts_the_busy_count(self):
+        busy = HTTPError("", 503, "", {"Retry-After": "20"}, None)
+        broken = HTTPError("", 500, "", {}, None)
+        responses = [busy] * MAX_BUSY_RETRIES + [broken, busy, PAGE1, PAGE2]
+        _, sleeps, _ = run_with_fake_fetch(responses)
+        self.assertEqual(sleeps, [20] * MAX_BUSY_RETRIES + [3, 20, 3])
+
+    def test_the_configured_delay_stays_the_minimum_wait_on_a_busy_answer(self):
+        config = test_config(["physics:astro-ph:EP"])
+        for delay, retry_after, expected in ((900, "20", 900), (900, "999999999", 900),
+                                             (30, "20", 30), (3, "999999999", MAX_RETRY_AFTER_S)):
+            with self.subTest(delay=delay, retry_after=retry_after):
+                config["delay_s"] = delay
+                busy = HTTPError("", 503, "", {"Retry-After": retry_after}, None)
+                with tempfile.TemporaryDirectory() as root:
+                    args = parse_args(["--until", "2026-12-20", "--out", f"{root}/x.tsv"], config)
+                    sleeps = []
+                    harvest(config, args, fake_fetch([busy, PAGE1, PAGE2], []), sleeps.append)
+                self.assertEqual(sleeps, [expected, delay])
+
     def test_a_dropped_connection_is_retried_like_a_timeout(self):
         for drop in (http.client.IncompleteRead(b"par"), ConnectionResetError("reset"),
                      http.client.RemoteDisconnected("closed")):
