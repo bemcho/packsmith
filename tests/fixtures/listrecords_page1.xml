@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
+  <ListRecords>
+    <record>
+      <header><identifier>oai:arXiv.org:2401.00001</identifier><datestamp>2024-02-01</datestamp></header>
+      <metadata><arXiv xmlns="http://arxiv.org/OAI/arXiv/">
+        <authors><author><keyname>Example</keyname><forenames>Ada</forenames></author><author><keyname>Sample</keyname><forenames>Ben</forenames></author><author><keyname>Test</keyname><forenames>Cy</forenames></author><author><keyname>Four</keyname><forenames>Dee</forenames></author></authors>
+        <id>2401.00001</id>
+        <created>2024-01-03</created>
+        <title>A storm title</title>
+        <categories>astro-ph.EP</categories>
+        <doi>10.1234/planet.1</doi>
+        <license>http://creativecommons.org/licenses/by/4.0/</license>
+        <abstract>Storms on Jupiter.
+        Wind moved.</abstract>
+      </arXiv></metadata>
+    </record>
+    <record>
+      <header><identifier>oai:arXiv.org:2401.00002</identifier><datestamp>2024-02-02</datestamp></header>
+      <metadata><arXiv xmlns="http://arxiv.org/OAI/arXiv/">
+        <authors><author><keyname>Example</keyname><forenames>Ada</forenames></author></authors>
+        <id>2401.00002</id>
+        <created>2024-01-09</created>
+        <title>An aerosol title</title>
+        <categories>physics.ao-ph</categories>
+        <journal-ref>Atmosphere Letters 3 (2024)</journal-ref>
+        <doi>10.48550/arXiv.2401.00002</doi>
+        <abstract>Aerosols.</abstract>
+      </arXiv></metadata>
+    </record>
+    <record>
+      <header><identifier>oai:arXiv.org:2401.00003</identifier><datestamp>2024-02-03</datestamp></header>
+      <metadata><arXiv xmlns="http://arxiv.org/OAI/arXiv/">
+        <authors><author><keyname>Example</keyname><forenames>Ada</forenames></author></authors>
+        <id>2401.00003</id>
+        <created>2024-01-09</created>
+        <title>A cross-list</title>
+        <categories>astro-ph.SR astro-ph.EP</categories>
+        <abstract>An exoplanet.</abstract>
+      </arXiv></metadata>
+    </record>
+    <resumptionToken>page2token</resumptionToken>
+  </ListRecords>
+</OAI-PMH>

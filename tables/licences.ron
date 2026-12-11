@@ -1,0 +1,5 @@
+(
+    shown: ["CC0-1.0 (metadata)", "CC0-1.0", "CC-BY-4.0", "CC-BY-3.0", "CC-BY-2.0", "CC-BY-1.0", "US-Gov-PD", "PD-old"],
+    link_only_suffix: " (link only)",
+    source_urls: {"arXiv": "https://arxiv.org", "Wikidata": "https://www.wikidata.org"},
+)

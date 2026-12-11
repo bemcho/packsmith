@@ -1,0 +1,28 @@
+[harvest]
+endpoint = "https://oaipmh.arxiv.org/oai"       # V3 L1652
+metadata_prefix = "arXiv"                       # V3 L1652, L1728
+sets = ["physics:astro-ph:EP", "physics:physics:ao-ph"]  # M15-D16
+categories = ["astro-ph.EP", "physics.ao-ph"]   # V3 L6070
+tags = ["weather", "climate", "giant-planets"]  # V3 L6052
+from = "2015-01-01"                             # H44
+delay_s = 3                                     # V3 L1652: one request every three seconds
+client = "packsmith-harvest/0.1"                # V3 L1736
+contact = ""                                    # V3 L1736: the owner sets a team address
+
+[draft]
+backend = "codex"            # O-draft: Codex saved login
+codex_model = "gpt-6.2-sol"  # O-draft: OpenAI GPT-6.2 Sol
+codex_effort = "high"        # O-draft
+codex_timeout_s = 600        # M15 Task 9
+# Used only by the optional HTTP backend.
+service = ""
+model = ""
+api_key_env = ""
+key_header = ""
+input = { cc_by = "full-text", cc0 = "full-text", other = "abstract-and-release" } # H42, M15-D21
+
+[check]
+backend = "claude-api-run"
+model = "claude-opus-5-5"
+cap = "" # M15-D19: the owner sets a positive USD hard cap per run
+tool_path = "claude-api-run"
