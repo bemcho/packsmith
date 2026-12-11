@@ -39,6 +39,8 @@ cargo run --manifest-path "$GAME/Cargo.toml" -p af_packsmith -- check cards-src 
 
 Use the resolved, verified CC BY/CC0 arXiv version when available. Other records use their arXiv metadata abstract. The journal DOI is bibliographic.
 
+The draft runner requires an actual model/version receipt. The offline Codex fixture supplies a structured receipt. Live Codex needs a verified CLI or adapter that exposes the provider's runtime model/version in the event stream. A run with a missing or ambiguous receipt remains shortlisted. The HTTP backend sends a JSON object with `model` and `prompt` and expects `model` (the runtime identifier) and `response` (the answer text). The service URL must use HTTPS or loopback HTTP.
+
 ### 12. Verify independent check and retraction tooling
 
 ```sh
