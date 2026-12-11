@@ -10,11 +10,11 @@ import tomllib
 import unittest
 from urllib.error import HTTPError
 from urllib.parse import quote
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from draft import (
     attribution, byline, contains_secret, draft_main, fact_keys, is_tmpfs, notes, parse_answer,
-    prompt, read_candidate, ron_str, runtime_model, send, skeleton, volatile_staging,
+    prompt, read_candidate, ron_str, send, skeleton, volatile_staging,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,15 +36,17 @@ def cand():
     return read_candidate(CANDIDATES, CARD)
 
 
-def runtime_receipt(model="fake-sol-v1"):
-    return json.dumps({"type": "model.receipt", "model": model}) + "\n"
+# Events as printed by codex-cli 0.177.1 `exec --json` (ids replaced, one stderr WARN line
+# removed): no event carries the served model.
+CODEX_EVENTS = (FIXTURES / "codex_exec_events.jsonl").read_text()
+REQUESTED = "codex gpt-6.2-sol (requested; the CLI does not report the served model)"
 
 
 def fake_codex(answer=ANSWER, exit_code=0, stdout=None, stderr=""):
     def run(argv, **kwargs):
         Path(argv[argv.index("-o") + 1]).write_text(answer)
         return subprocess.CompletedProcess(argv, exit_code,
-                                           runtime_receipt() if stdout is None else stdout, stderr)
+                                           CODEX_EVENTS if stdout is None else stdout, stderr)
     return run
 
 
@@ -73,7 +75,7 @@ class DraftTests(unittest.TestCase):
             self.assertTrue(card_path(root).exists())
             attempt = Path(root) / "drafts" / (STEM + ".1.attempt.json")
             data = json.loads(attempt.read_text())
-            self.assertEqual((data["attempt"], data["draft_runs"], data["model"]), (1, 1, "fake-sol-v1"))
+            self.assertEqual((data["attempt"], data["draft_runs"], data["model"]), (1, 1, REQUESTED))
             self.assertTrue(data["bundle_digest"].startswith("sha256:"))
 
     def test_codex_backend_argv_and_prompt_on_stdin(self):
@@ -106,7 +108,7 @@ class DraftTests(unittest.TestCase):
         cfg = dict(config(), api_key_env=KEY_NAME)
         with patch.dict(os.environ, {KEY_NAME: SENTINEL_KEY, "OPENAI_API_KEY": SENTINEL_KEY}):
             result = send(cfg, "PROMPT TEXT", run=run)
-        self.assertEqual((result.response, result.model), (ANSWER, "fake-sol-v1"))
+        self.assertEqual((result.response, result.model), (ANSWER, REQUESTED))
         self.assertEqual(len(roots), 1)
         self.assertFalse(roots[0].exists())
 
@@ -124,12 +126,8 @@ class DraftTests(unittest.TestCase):
         def timeout(argv, **kw):
             raise subprocess.TimeoutExpired(argv, kw["timeout"], output=SENTINEL_KEY)
 
-        nested_receipt = json.dumps({"type": "item.completed", "item": {"text": runtime_receipt()}})
-        conflicting_receipts = runtime_receipt() + runtime_receipt("other-model-v2")
         for reason, run in (("exit 1", fake_codex(exit_code=1)), ("empty result", fake_codex("")),
-                            ("timeout", timeout), ("missing runtime model", fake_codex(stdout="model: gpt-6.2-sol")),
-                            ("missing runtime model", fake_codex(stdout=nested_receipt)),
-                            ("missing runtime model", fake_codex(stdout=conflicting_receipts))):
+                            ("timeout", timeout)):
             with self.subTest(reason=reason), TemporaryDirectory() as root:
                 status, _, _ = cli(root, run)
                 self.assertEqual(status, 1)
@@ -138,15 +136,28 @@ class DraftTests(unittest.TestCase):
                 self.assertFalse((Path(root) / "drafts" / (STEM + ".1.txt")).exists())
                 self.assertTrue((Path(root) / "drafts" / (STEM + ".1.attempt.json")).exists())
 
-    def test_the_real_codex_event_stream_names_no_model_so_the_draft_fails_closed(self):
-        # Events as printed by codex-cli 0.177.1 `exec --json` (ids replaced, one stderr WARN
-        # line removed): no event carries the served model, so no receipt can be read.
-        events = (FIXTURES / "codex_exec_events.jsonl").read_text()
-        self.assertIsNone(runtime_model(events))
+    def test_codex_records_the_requested_model_marked_as_requested(self):
+        # The real event stream names no served model, so the label is the `-m` value we passed.
+        self.assertNotIn("model", CODEX_EVENTS)
         with TemporaryDirectory() as root:
-            status, _, _ = cli(root, fake_codex(stdout=events))
-            self.assertEqual(status, 1)
-            self.assertIn("discarded: no answer (missing runtime model)", notes_path(root).read_text())
+            status, _, _ = cli(root, fake_codex(stdout=CODEX_EVENTS))
+            self.assertEqual(status, 0)
+            self.assertIn(f'drafted_by: "{REQUESTED}"', card_path(root).read_text())
+        with TemporaryDirectory() as root:
+            status, _, _ = cli(root, fake_codex(), dict(config(), codex_model="gpt-other.1"))
+            self.assertEqual(status, 0)
+            self.assertIn('drafted_by: "codex gpt-other.1 (requested;', card_path(root).read_text())
+
+    def test_codex_refuses_to_draft_without_a_usable_requested_model(self):
+        for argv_model in ([], ["-m", "bad model!"], ["-m"]):
+            with self.subTest(argv_model=argv_model), TemporaryDirectory() as root:
+                run = Mock(side_effect=fake_codex())
+                with patch("draft.codex_argv", return_value=["codex", "exec", *argv_model]):
+                    status, _, _ = cli(root, run)
+                self.assertEqual(status, 1)
+                run.assert_not_called()
+                self.assertFalse(card_path(root).exists())
+                self.assertIn("discarded: no answer (no requested model)", notes_path(root).read_text())
 
     def test_the_key_never_reaches_disk_or_output(self):
         captured = []
@@ -180,7 +191,7 @@ class DraftTests(unittest.TestCase):
         escaped = ANSWER.replace("Turning Winds", r"sentinel-draft-key\/test\u002b42")
         cases = (fake_codex(ANSWER.replace("Turning Winds", SENTINEL_KEY)),
                  fake_codex(exit_code=1, stderr=SENTINEL_KEY), fake_codex(escaped),
-                 fake_codex(stdout=runtime_receipt() + SENTINEL_KEY))
+                 fake_codex(stdout=CODEX_EVENTS + SENTINEL_KEY))
         for run in cases:
             with TemporaryDirectory() as root:
                 with patch.dict(os.environ, {KEY_NAME: SENTINEL_KEY, "OPENAI_API_KEY": SENTINEL_KEY}):
@@ -200,6 +211,12 @@ class DraftTests(unittest.TestCase):
             with self.subTest(shape=shape[:6]):
                 self.assertTrue(contains_secret(f"see {shape} here", set()))
                 self.assertTrue(contains_secret(quote(f"see {shape} here"), set()))
+        for shape in shapes:  # No word boundary may hide a shape.
+            for prefix in ("x", "7", "_"):
+                with self.subTest(shape=shape[:6], prefix=prefix):
+                    self.assertTrue(contains_secret(f"see {prefix}{shape} here", set()))
+        for lower_shape in ("sk-" + "abcdefghij" * 3, "sk-proj-" + "abcdefghij-" * 3 + "Z"):
+            self.assertTrue(contains_secret(f"is{lower_shape}", set()))
         for plain in ("A risk-informed-decision-making-under-uncertainty study",
                       "Winds of 40 m/s near the 60 N band", "the task-force reply"):
             self.assertFalse(contains_secret(plain, set()))
@@ -226,14 +243,15 @@ class DraftTests(unittest.TestCase):
 
     def test_a_model_name_that_is_a_secret_is_rejected(self):
         key = "sentinel-draft-key-test-42"  # Shaped like a model id, unlike SENTINEL_KEY.
-        with TemporaryDirectory() as root, patch.dict(os.environ, {KEY_NAME: key}):
-            status, _, _ = cli(root, fake_codex(stdout=runtime_receipt(key)),
-                               dict(config(), api_key_env=KEY_NAME))
-            self.assertEqual(status, 1)
-            self.assertFalse(card_path(root).exists())
-            for path in Path(root).rglob("*"):
-                if path.is_file():
-                    self.assertNotIn(key, path.read_text())
+        shaped = "x" + "sk-" + "A1b2" * 6
+        for model, env in ((key, {KEY_NAME: key}), (shaped, {})):
+            with self.subTest(model=model[:6]), TemporaryDirectory() as root, patch.dict(os.environ, env):
+                status, _, _ = cli(root, fake_codex(), dict(config(), api_key_env=KEY_NAME, codex_model=model))
+                self.assertEqual(status, 1)
+                self.assertFalse(card_path(root).exists())
+                for path in Path(root).rglob("*"):
+                    if path.is_file():
+                        self.assertNotIn(model, path.read_text())
 
     def test_the_prompt_says_the_bundle_is_data_before_the_bundle(self):
         with TemporaryDirectory() as root:
@@ -255,6 +273,15 @@ class DraftTests(unittest.TestCase):
             with TemporaryDirectory() as root:
                 cli(root, fake_codex(json.dumps(partial)))
                 self.assertIn("unreadable answer", notes_path(root).read_text())
+
+    def test_a_refusal_that_cannot_be_encoded_is_still_recorded(self):
+        refusal = '{"part_e": ["bad \\ud800 reason"]}'
+        with TemporaryDirectory() as root:
+            status, _, err = cli(root, fake_codex(refusal))
+            self.assertEqual((status, err), (1, ""))
+            self.assertIn("discarded: refused (bad ", notes_path(root).read_text())
+            data = json.loads((Path(root) / "drafts" / (STEM + ".1.attempt.json")).read_text())
+            self.assertTrue(data["error"].startswith("discarded: refused"))
 
     def test_sigterm_removes_the_staging_root(self):
         before = signal.getsignal(signal.SIGTERM)

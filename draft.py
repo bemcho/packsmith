@@ -42,8 +42,12 @@ SECRET_ENV_NAME = re.compile(r"(?:API_?KEY|ACCESS_TOKEN|AUTH_TOKEN|_SECRET(?:_KE
 MIN_SECRET_LEN = 8
 # The paper text is untrusted and the read-only sandbox can still read files, so an
 # injected instruction could make the model echo a credential it found on disk.
+# None of the shapes may need a word boundary: a prefix such as "x" must not hide a key.
 CREDENTIAL_SHAPES = tuple(re.compile(pattern) for pattern in (
-    r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}",  # API keys; not inside words like "risk-informed-..."
+    r"sk-[A-Za-z0-9]{20,}",  # API key without hyphens
+    # API key with hyphens or underscores. Plain hyphenated words ("risk-informed-decision-
+    # making-...") are all lowercase, so a digit or capital letter marks a key.
+    r"sk-(?=[A-Za-z0-9_-]*[0-9A-Z])[A-Za-z0-9_-]{20,}",
     r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.",  # JWT
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
     r"AKIA[0-9A-Z]{16}",  # AWS access key id
@@ -151,20 +155,16 @@ def codex_argv(config, result_path):
             "-o", str(result_path), "-"]
 
 
-def runtime_model(stdout):
-    """Accept an explicit runtime receipt from the runner's event stream."""
-    models = set()
-    for line in stdout.splitlines():
-        try:
-            event = json.loads(line)
-        except (ValueError, RecursionError):
-            continue
-        if isinstance(event, dict) and event.get("type") == "model.receipt":
-            model = event.get("model")
-            if not isinstance(model, str) or not MODEL_ID.fullmatch(model):
-                return None
-            models.add(model)
-    return models.pop() if len(models) == 1 else None
+def requested_model(argv):
+    """The model the runner was asked for (`-m`), if it has a usable identifier."""
+    position = argv.index("-m") + 1 if "-m" in argv else len(argv)
+    model = argv[position] if position < len(argv) else ""
+    return model if MODEL_ID.fullmatch(model) else None
+
+
+def requested_label(model):
+    # `codex exec --json` never reports the served model, so the label says it is a request.
+    return f"codex {model} (requested; the CLI does not report the served model)"
 
 
 def codex_draft(config, prompt_text, run, sensitive):
@@ -177,6 +177,9 @@ def codex_draft(config, prompt_text, run, sensitive):
                 directory.mkdir(mode=0o700)
             result_path = results / "answer.txt"
             argv = codex_argv(config, result_path)
+            model = requested_model(argv)
+            if model is None:
+                return DraftResult(error="no requested model")
             env = {name: os.environ[name] for name in RUNTIME_VARS
                    if name in os.environ and name != config.get("api_key_env")
                    and not contains_secret(os.environ[name], sensitive)}
@@ -198,10 +201,7 @@ def codex_draft(config, prompt_text, run, sensitive):
                 return DraftResult(error="empty result", called=True)
             if contains_secret(response, sensitive):
                 return DraftResult(error="unsafe response", called=True)
-            model = runtime_model(completed.stdout or "")
-            if model is None:
-                return DraftResult(error="missing runtime model", called=True)
-            return DraftResult(response, model, called=True)
+            return DraftResult(response, requested_label(model), called=True)
     except subprocess.TimeoutExpired:
         return DraftResult(error="timeout", called=True)
     except UnicodeError:
@@ -659,7 +659,8 @@ def refusal(answer):
     if (isinstance(answer, dict) and list(answer) == ["part_e"]
             and isinstance(answer["part_e"], list) and answer["part_e"]
             and all(isinstance(flag, str) for flag in answer["part_e"])):
-        return "; ".join(answer["part_e"])
+        # Escaped text can hold an unpaired surrogate, which the notes file cannot encode.
+        return "; ".join(answer["part_e"]).encode("utf-8", errors="replace").decode("utf-8")
     return None
 
 
