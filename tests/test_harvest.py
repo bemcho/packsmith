@@ -1,5 +1,6 @@
 import contextlib
 import csv
+import http.client
 import io
 from pathlib import Path
 import tempfile
@@ -10,7 +11,8 @@ from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
 
 from harvest import (
-    created_in_range, harvest, keep, main, matches, parse_args, parse_page, tags_for,
+    MAX_BUSY_RETRIES, MAX_RETRY_AFTER_S, created_in_range, harvest, keep, main, matches,
+    parse_args, parse_page, tags_for,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -90,6 +92,14 @@ class Records(unittest.TestCase):
         second = by_id(rows, "2401.00002")
         self.assertEqual((second["licence"], second["licensed_version"]), ("", ""))
 
+    def test_the_licence_is_whitespace_normalised(self):
+        padded = PAGE1.replace(b"<license>http://creativecommons.org/licenses/by/4.0/</license>",
+                               b"<license>\n  http://creativecommons.org/licenses/by/4.0/\n</license>")
+        self.assertNotEqual(padded, PAGE1)
+        _, _, rows = run_with_fake_fetch([padded, PAGE2])
+        self.assertEqual(by_id(rows, "2401.00001")["licence"],
+                         "http://creativecommons.org/licenses/by/4.0/")
+
     def test_keep_by_any_listed_category(self):
         categories = ["astro-ph.EP", "physics.ao-ph"]
         self.assertTrue(keep({"categories": ["astro-ph.SR", "astro-ph.EP"]}, categories))
@@ -146,6 +156,77 @@ class Harvest(unittest.TestCase):
         calls, sleeps, _ = run_with_fake_fetch([busy, PAGE1, PAGE2])
         self.assertEqual(sleeps, [20, 3])
         self.assertEqual(calls[0], calls[1])
+
+    def test_429_waits_like_503(self):
+        busy = HTTPError("", 429, "", {"Retry-After": "20"}, None)
+        _, sleeps, _ = run_with_fake_fetch([busy, PAGE1, PAGE2])
+        self.assertEqual(sleeps, [20, 3])
+
+    def test_a_huge_retry_after_is_capped(self):
+        busy = HTTPError("", 503, "", {"Retry-After": "999999999"}, None)
+        _, sleeps, _ = run_with_fake_fetch([busy, PAGE1, PAGE2])
+        self.assertEqual(sleeps, [MAX_RETRY_AFTER_S, 3])
+
+    def test_a_server_that_stays_busy_ends_the_run_with_set_and_token(self):
+        calls, sleeps = [], []
+        busy = [HTTPError("", 503, "", {"Retry-After": "20"}, None) for _ in range(50)]
+        with tempfile.TemporaryDirectory() as root:
+            config = test_config(["physics:astro-ph:EP"])
+            args = parse_args(["--until", "2026-12-20", "--out", f"{root}/x.tsv"], config)
+            with self.assertRaisesRegex(ValueError, "physics:astro-ph:EP.*initial"):
+                harvest(config, args, fake_fetch(busy, calls), sleeps.append)
+        self.assertEqual(len(calls), MAX_BUSY_RETRIES + 1)
+        self.assertEqual(sleeps, [20] * MAX_BUSY_RETRIES)
+
+    def test_a_dropped_connection_is_retried_like_a_timeout(self):
+        for drop in (http.client.IncompleteRead(b"par"), ConnectionResetError("reset"),
+                     http.client.RemoteDisconnected("closed")):
+            with self.subTest(drop=type(drop).__name__):
+                calls, sleeps, rows = run_with_fake_fetch([drop, PAGE1, PAGE2])
+                self.assertEqual(sleeps, [3, 3])
+                self.assertEqual(len(rows), 4)
+
+    def test_a_connection_that_keeps_dropping_reports_set_and_token(self):
+        config = test_config(["physics:astro-ph:EP"])
+        with tempfile.TemporaryDirectory() as root:
+            args = parse_args(["--until", "2026-12-20", "--out", f"{root}/x.tsv"], config)
+            fetch = fake_fetch([PAGE1] + [http.client.IncompleteRead(b"")] * 3, [])
+            with self.assertRaisesRegex(ValueError, "physics:astro-ph:EP.*page2token"):
+                harvest(config, args, fetch, lambda _: None)
+
+    def test_a_server_with_endless_fresh_tokens_stops_at_the_page_cap(self):
+        calls = []
+
+        def endless(url):
+            calls.append(url)
+            return PAGE1.replace(b"page2token", f"token{len(calls)}".encode())
+
+        config = test_config(["physics:astro-ph:EP"])
+        with tempfile.TemporaryDirectory() as root, patch("harvest.MAX_PAGES", 5):
+            args = parse_args(["--until", "2026-12-20", "--out", f"{root}/x.tsv"], config)
+            with self.assertRaisesRegex(ValueError, "physics:astro-ph:EP.*token5.*page"):
+                harvest(config, args, endless, lambda _: None)
+        self.assertEqual(len(calls), 5)
+
+    def test_the_page_cap_counts_each_set_on_its_own(self):
+        with patch("harvest.MAX_PAGES", 2):
+            _, _, rows = run_with_fake_fetch([PAGE1, PAGE2, PAGE1, PAGE2],
+                                             ["physics:astro-ph:EP", "physics:physics:ao-ph"])
+        self.assertEqual(len(rows), 4)
+
+    def test_the_request_names_the_client_and_the_contact(self):
+        config = test_config(["physics:astro-ph:EP"])
+        no_records = (b'<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">'
+                      b'<error code="noRecordsMatch"/></OAI-PMH>')
+        with (tempfile.TemporaryDirectory() as root, patch("harvest.urlopen") as network,
+              contextlib.redirect_stdout(io.StringIO())):
+            network.return_value.__enter__.return_value.read.return_value = no_records
+            status = main(["--until", "2026-12-20", "--out", f"{root}/x.tsv",
+                           "--sets", "physics:astro-ph:EP"], config)
+        self.assertEqual(status, 0)
+        request = network.call_args.args[0]
+        self.assertEqual(request.get_header("User-agent"),
+                         "packsmith-harvest/0.1 (workshop@example.test)")
 
     def test_the_list_flags_default_to_the_config(self):
         flags = ["--until", "2026-12-20", "--out", "x.tsv"]

@@ -5,12 +5,13 @@ import csv
 import os
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
+from http.client import HTTPException
 from pathlib import Path
 import re
 import sys
 import time
 import tomllib
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
@@ -25,6 +26,9 @@ COLUMNS = (
 )
 MIN_DELAY = 3  # V3 L1652: minimum seconds between requests.
 RETRIES = 2  # M15 Task 8: two retries for ordinary transport errors.
+MAX_RETRY_AFTER_S = 600  # A longer Retry-After is waited out at this length, not obeyed.
+MAX_BUSY_RETRIES = 5  # Consecutive 429/503 answers with Retry-After before the run stops.
+MAX_PAGES = 1000  # Per set; a harvest of ~1000 records per page is far below this.
 WITHDRAWN = re.compile(
     r"\b(?:withdrawn\s+(?:by|due|because|at)|"
     r"(?:paper|article|submission|manuscript|preprint|version)\s+"
@@ -116,7 +120,7 @@ def parse_record(metadata, datestamp):
         "source_id": source_id, "created": created, "datestamp": datestamp,
         "title": value("title"), "abstract": value("abstract"), "authors": authors,
         "primary": categories[0], "categories": categories, "journal_ref": value("journal-ref"),
-        "doi": value("doi"), "licence": metadata.findtext("ar:license", "", NS),
+        "doi": value("doi"), "licence": value("license"),
         "withdrawn": "yes" if WITHDRAWN.search(value("comments")) else "no",
     }
 
@@ -179,23 +183,40 @@ def retry_after(value, minimum):
     return max(minimum, (retry_at - datetime.now(timezone.utc)).total_seconds())
 
 
+def busy_wait(exc, delay):
+    """Seconds a 429/503 with Retry-After asks us to wait (capped), else None."""
+    if isinstance(exc, HTTPError) and exc.code in (429, 503) and exc.headers:
+        wait = retry_after(exc.headers.get("Retry-After"), delay)
+        if wait is not None:
+            return min(wait, MAX_RETRY_AFTER_S)
+    return None
+
+
 def fetch_page(url, fetch, sleep, delay):
-    failures = 0
+    failures = busy = 0
     while True:
         try:
             return parse_page(fetch(url))
-        except (URLError, TimeoutError) as exc:
-            wait = None
+        except (OSError, HTTPException) as exc:  # URLError and timeouts are OSErrors.
+            wait = busy_wait(exc, delay)
             if isinstance(exc, HTTPError):
-                if exc.code == 503 and exc.headers:
-                    wait = retry_after(exc.headers.get("Retry-After"), delay)
                 exc.close()
-            if wait is None:
+            if wait is not None:
+                if busy >= MAX_BUSY_RETRIES:
+                    raise
+                busy += 1
+            else:
+                # Any other error, including a 429/503 without a usable Retry-After,
+                # is retried after the normal delay, at most RETRIES times.
                 if failures >= RETRIES:
                     raise
                 failures += 1
                 wait = delay
             sleep(wait)
+
+
+def position(set_name, token):
+    return f"set {set_name}, resumption token {token or '(initial)'}"
 
 
 def collect(config, args, fetch, sleep):
@@ -232,8 +253,8 @@ def collect(config, args, fetch, sleep):
                     records, next_token = fetch_page(url, fetch, sleep, delay)
                     if next_token and next_token in tokens:
                         raise ValueError("repeated resumption token")
-                except (ValueError, URLError, TimeoutError) as exc:
-                    raise ValueError(f"set {set_name}, resumption token {token or '(initial)'}: {exc}") from exc
+                except (ValueError, OSError, HTTPException) as exc:
+                    raise ValueError(f"{position(set_name, token)}: {exc}") from exc
                 seen += len(records)
                 for record in records:
                     source_id = record["source_id"]
@@ -246,6 +267,8 @@ def collect(config, args, fetch, sleep):
                     break
                 token = next_token
                 tokens.add(token)
+                if len(tokens) >= MAX_PAGES:  # One more page would pass the cap.
+                    raise ValueError(f"{position(set_name, token)}: more than {MAX_PAGES} pages")
     # Publish atomically without replacing a destination created during the run.
     os.link(tmp, args.out)
     tmp.unlink()
