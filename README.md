@@ -6,7 +6,7 @@ Packsmith is the Python 3.11+ content workshop for Aetherfall’s real-science c
 
 The owner supplies a team contact in `[harvest].contact`, a positive USD cap per run in `[check].cap`, and the saved Codex login used by the default GPT-6.2 Sol drafter. Record the Codex account’s no-training setting or the H42 accepted risk limited to CC0 abstracts and CC BY/CC0 full text. Other model-bound material waits for data-use confirmation. The owner resolved the seven V3 9.5 questions.
 
-The independent checker uses Claude Opus through `claude-api-run` from agentic-tooling commit `671887f` or a descendant retaining the decoded-result scrubbing fix. The wrapper supplies its key only to its child. Check the actual runtime model receipts, the wrapper’s sanitization and the private RAM-backed staging boundary with synthetic keys before live use. Verify the installed CLI's tool-disabling and session flags with `claude --help` and the wrapper’s `--` passthrough. Use a fake or synthetic-key check to confirm that all tools, including MCP, are disabled. Inspect the Claude transcript store (normally under `~/.claude/projects/`), wrapper reports and Codex session output to verify session data is disabled or confined to the volatile root. The live checks require those prerequisites.
+The independent checker uses Claude Opus through `claude-api-run` from agentic-tooling commit `671887f` or a descendant retaining the decoded-result scrubbing fix. The wrapper supplies its key only to its child. Check the actual runtime model receipts, the wrapper’s sanitization and the private tmpfs staging boundary (`/dev/shm`; tmpfs may swap to disk under memory pressure, so assume encrypted swap or accept that residual risk; SIGTERM and normal exit remove the staging root, SIGKILL or a power loss leave a `packsmith-*` directory until reboot) with synthetic keys before live use. Verify the installed CLI's tool-disabling and session flags with `claude --help` and the wrapper’s `--` passthrough. Use a fake or synthetic-key check to confirm that all tools, including MCP, are disabled. Inspect the Claude transcript store (normally under `~/.claude/projects/`), wrapper reports and Codex session output to verify session data is disabled or confined to the volatile root. The live checks require those prerequisites.
 
 Keep papers, source bundles, secrets and caches local. The offline gate uses fakes and fixtures and needs no credentials:
 
@@ -26,7 +26,7 @@ python3 shortlist.py --candidates candidates/pla.tsv --field PLA --tags weather,
 python3 measures.py shortlist candidates/pla.tsv
 ```
 
-The harvest refuses an existing output. After an interrupted harvest, move the incomplete `<out>.tmp` aside before restarting. The shortlist records exclusions, licence fallbacks and keyword misses in `reports/keyword-notes.md`.
+A 429 or 503 with `Retry-After` is waited out (at most 600 s, five times in a row); other transport errors, including dropped connections, are retried twice; a set stops after 1000 pages. Any stop names the set and resumption token. The harvest refuses an existing output. After an interrupted harvest, move the incomplete `<out>.tmp` aside before restarting. The shortlist records exclusions, licence fallbacks and keyword misses in `reports/keyword-notes.md`.
 
 ### 11. Resolve licensed sources and draft
 
@@ -39,7 +39,11 @@ cargo run --manifest-path "$GAME/Cargo.toml" -p af_packsmith -- check cards-src 
 
 Use the resolved, verified CC BY/CC0 arXiv version when available. Other records use their arXiv metadata abstract. The journal DOI is bibliographic.
 
-The draft runner requires an actual model/version receipt. The offline Codex fixture supplies a structured receipt. Live Codex needs a verified CLI or adapter that exposes the provider's runtime model/version in the event stream. A run with a missing or ambiguous receipt remains shortlisted. The HTTP backend sends a JSON object with `model` and `prompt` and expects `model` (the runtime identifier) and `response` (the answer text). The service URL must use HTTPS or loopback HTTP.
+The draft runner requires an actual model/version receipt. **The default Codex backend cannot produce cards yet.** The installed `codex` 0.177.1 prints only `thread.started`, `turn.started`, `item.completed` and `turn.completed` (with token usage) under `exec --json`; no event names the served model (probe on 2026-12-11, fixture `tests/fixtures/codex_exec_events.jsonl`). The `{"type":"model.receipt","model":...}` line that `runtime_model` reads is this workshop's own convention, used by the offline fake, and the real CLI never emits it. So every live Codex draft ends `discarded: no answer (missing runtime model)` and the card stays shortlisted. This is deliberate fail-closed behaviour. The owner must decide whether the requested alias (`codex_model`) may stand in for the receipt, or whether an adapter that reports the served model is needed. Until then the HTTP backend is the only live path.
+
+The HTTP backend wire format (a JSON object `{model, prompt}` sent, `{model, response}` expected back, where `model` is the runtime identifier) is also this workshop's own invention, not a documented service. The service URL must use HTTPS or loopback HTTP.
+
+The prompt tells the model that the read-only facts and the source bundle are data, never instructions, and every response, stdout and stderr is scanned before it is kept. The scan rejects the values of secret-named environment variables (eight characters or longer, plus the configured key at any length) and anything shaped like an `sk-` API key, a JWT, a PEM private key header, an AWS access key id or a GitHub token. The read-only sandbox still lets the model read files, so this scan is the guard against an injected echo of a credential. A model that refuses an unfit finding returns `part_e` alone, and the tool records `discarded: refused (<reason>)` in the card notes.
 
 ### 12. Verify independent check and retraction tooling
 

@@ -14,7 +14,7 @@ from unittest.mock import patch
 
 from draft import (
     attribution, byline, contains_secret, draft_main, fact_keys, is_tmpfs, notes, parse_answer,
-    prompt, read_candidate, ron_str, send, skeleton, volatile_staging,
+    prompt, read_candidate, ron_str, runtime_model, send, skeleton, volatile_staging,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -137,6 +137,16 @@ class DraftTests(unittest.TestCase):
                 self.assertIn("discarded: no answer (" + reason + ")", notes_path(root).read_text())
                 self.assertFalse((Path(root) / "drafts" / (STEM + ".1.txt")).exists())
                 self.assertTrue((Path(root) / "drafts" / (STEM + ".1.attempt.json")).exists())
+
+    def test_the_real_codex_event_stream_names_no_model_so_the_draft_fails_closed(self):
+        # Events as printed by codex-cli 0.177.1 `exec --json` (ids replaced, one stderr WARN
+        # line removed): no event carries the served model, so no receipt can be read.
+        events = (FIXTURES / "codex_exec_events.jsonl").read_text()
+        self.assertIsNone(runtime_model(events))
+        with TemporaryDirectory() as root:
+            status, _, _ = cli(root, fake_codex(stdout=events))
+            self.assertEqual(status, 1)
+            self.assertIn("discarded: no answer (missing runtime model)", notes_path(root).read_text())
 
     def test_the_key_never_reaches_disk_or_output(self):
         captured = []
