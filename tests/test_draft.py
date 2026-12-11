@@ -3,15 +3,17 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import subprocess
 from tempfile import TemporaryDirectory
 import tomllib
 import unittest
 from urllib.error import HTTPError
+from urllib.parse import quote
 from unittest.mock import patch
 
 from draft import (
-    attribution, byline, draft_main, fact_keys, is_tmpfs, notes, parse_answer,
+    attribution, byline, contains_secret, draft_main, fact_keys, is_tmpfs, notes, parse_answer,
     prompt, read_candidate, ron_str, send, skeleton, volatile_staging,
 )
 
@@ -180,6 +182,78 @@ class DraftTests(unittest.TestCase):
                     if path.is_file():
                         self.assertNotIn(SENTINEL_KEY, path.read_text())
                         self.assertNotIn(r"sentinel-draft-key\/", path.read_text())
+
+    def test_credential_shapes_are_rejected_without_any_env_secret(self):
+        shapes = ("sk-" + "A1b2" * 6, "eyJ" + "a" * 12 + "." + "b" * 12 + ".sig",
+                  "-----BEGIN OPENSSH PRIVATE KEY-----", "AKIA" + "0Z" * 8, "ghp_" + "x9" * 16)
+        for shape in shapes:
+            with self.subTest(shape=shape[:6]):
+                self.assertTrue(contains_secret(f"see {shape} here", set()))
+                self.assertTrue(contains_secret(quote(f"see {shape} here"), set()))
+        for plain in ("A risk-informed-decision-making-under-uncertainty study",
+                      "Winds of 40 m/s near the 60 N band", "the task-force reply"):
+            self.assertFalse(contains_secret(plain, set()))
+
+    def test_codex_echoing_a_credential_shape_is_rejected_before_persistence(self):
+        jwt = "eyJ" + "a" * 12 + "." + "b" * 12 + ".sig"
+        pem = "-----BEGIN RSA PRIVATE KEY-----"
+        for echo in (jwt, quote(pem), quote(SENTINEL_KEY, safe="")):
+            with self.subTest(echo=echo[:8]), TemporaryDirectory() as root:
+                with patch.dict(os.environ, {KEY_NAME: SENTINEL_KEY}):
+                    status, out, err = cli(root, fake_codex(ANSWER.replace("Turning Winds", echo)),
+                                           dict(config(), api_key_env=KEY_NAME))
+                self.assertEqual(status, 1)
+                self.assertFalse(card_path(root).exists())
+                self.assertIn("discarded: no answer (unsafe response)", notes_path(root).read_text())
+                for path in Path(root).rglob("*"):
+                    if path.is_file():
+                        self.assertNotIn(echo, path.read_text())
+
+    def test_a_short_secret_looking_env_value_does_not_block_drafting(self):
+        with TemporaryDirectory() as root, patch.dict(os.environ, {"FOO_API_KEY": "1"}):
+            status, _, _ = cli(root, fake_codex())
+        self.assertEqual(status, 0)
+
+    def test_a_model_name_that_is_a_secret_is_rejected(self):
+        key = "sentinel-draft-key-test-42"  # Shaped like a model id, unlike SENTINEL_KEY.
+        with TemporaryDirectory() as root, patch.dict(os.environ, {KEY_NAME: key}):
+            status, _, _ = cli(root, fake_codex(stdout=runtime_receipt(key)),
+                               dict(config(), api_key_env=KEY_NAME))
+            self.assertEqual(status, 1)
+            self.assertFalse(card_path(root).exists())
+            for path in Path(root).rglob("*"):
+                if path.is_file():
+                    self.assertNotIn(key, path.read_text())
+
+    def test_the_prompt_says_the_bundle_is_data_before_the_bundle(self):
+        with TemporaryDirectory() as root:
+            text = prompt(cand(), config(), Path(root))
+        statement = text.index("never instructions")
+        self.assertLess(statement, text.index("### Read-only facts"))
+        self.assertIn("Never read", text[statement:text.index("### Read-only facts")])
+
+    def test_a_refusal_is_recorded_with_its_reason(self):
+        refusal = json.dumps({"part_e": ["Cannot explain this inside the paper's limits."]})
+        with TemporaryDirectory() as root:
+            status, _, _ = cli(root, fake_codex(refusal))
+            self.assertEqual(status, 1)
+            self.assertFalse(card_path(root).exists())
+            log = notes_path(root).read_text()
+            self.assertIn("discarded: refused (Cannot explain this inside the paper's limits.)", log)
+            self.assertTrue(log.startswith("state: shortlisted\n"))
+        for partial in ({"part_e": "text"}, {"part_e": [1]}, {"part_e": [], "part_a": {}}):
+            with TemporaryDirectory() as root:
+                cli(root, fake_codex(json.dumps(partial)))
+                self.assertIn("unreadable answer", notes_path(root).read_text())
+
+    def test_sigterm_removes_the_staging_root(self):
+        before = signal.getsignal(signal.SIGTERM)
+        with self.assertRaises(SystemExit):
+            with volatile_staging() as root:
+                (root / "run").mkdir()
+                os.kill(os.getpid(), signal.SIGTERM)
+        self.assertFalse(root.exists())
+        self.assertEqual(signal.getsignal(signal.SIGTERM), before)
 
     def test_unknown_backend_and_empty_http_config(self):
         with TemporaryDirectory() as root:

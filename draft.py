@@ -11,12 +11,13 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import tempfile
 import tomllib
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 from sources import ARXIV_ID, METADATA_LICENCE, METADATA_LICENCE_URL, open_licence, source_bundle
@@ -38,6 +39,16 @@ FACT_KEYS = {
 RUNTIME_VARS = ("PATH", "HOME", "CODEX_HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE")
 MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
 SECRET_ENV_NAME = re.compile(r"(?:API_?KEY|ACCESS_TOKEN|AUTH_TOKEN|_SECRET(?:_KEY)?$)", re.I)
+MIN_SECRET_LEN = 8
+# The paper text is untrusted and the read-only sandbox can still read files, so an
+# injected instruction could make the model echo a credential it found on disk.
+CREDENTIAL_SHAPES = tuple(re.compile(pattern) for pattern in (
+    r"(?<![A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}",  # API keys; not inside words like "risk-informed-..."
+    r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.",  # JWT
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
+    r"AKIA[0-9A-Z]{16}",  # AWS access key id
+    r"gh[pousr]_[A-Za-z0-9]{30,}",  # GitHub token
+))
 ESCAPE = re.compile(r'\\(?:u[0-9a-fA-F]{4}|["/\\bfnrt])')
 HTTP_HEADER = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
 
@@ -78,33 +89,51 @@ def is_tmpfs(path):
     return False
 
 
+def exit_on_signal(signum, frame):
+    raise SystemExit(128 + signum)
+
+
 @contextmanager
 def volatile_staging():
     base = Path("/dev/shm")
     if base.resolve() != base or not is_tmpfs(base):
         raise OSError("private tmpfs staging unavailable")
-    with tempfile.TemporaryDirectory(prefix="packsmith-", dir=base) as directory:
-        root = Path(directory)
-        if (root.resolve() != root or root.stat().st_mode & 0o777 != 0o700
-                or not is_tmpfs(root)):
-            raise OSError("private tmpfs staging unavailable")
-        yield root
+    # SIGTERM would skip the cleanup below and leave the staging root behind.
+    previous = signal.signal(signal.SIGTERM, exit_on_signal)
+    try:
+        with tempfile.TemporaryDirectory(prefix="packsmith-", dir=base) as directory:
+            root = Path(directory)
+            if (root.resolve() != root or root.stat().st_mode & 0o777 != 0o700
+                    or not is_tmpfs(root)):
+                raise OSError("private tmpfs staging unavailable")
+            yield root
+    finally:
+        signal.signal(signal.SIGTERM, previous)
 
 
 def secrets(config):
+    """Values to keep out of every text: the configured key, and long secret-named env values.
+
+    A very short value (for example FOO_API_KEY=1) would match almost any text, so only
+    the configured key is protected at any length.
+    """
     key_env = config.get("api_key_env")
     return {value for name, value in os.environ.items()
-            if value and (name == key_env or SECRET_ENV_NAME.search(name))}
+            if value and (name == key_env
+                          or (SECRET_ENV_NAME.search(name) and len(value) >= MIN_SECRET_LEN))}
 
 
 def contains_secret(text, sensitive):
-    if not text or not sensitive:
+    """True if text holds a known secret value or anything shaped like a credential."""
+    if not text:
         return False
 
     # A transport envelope may itself contain a JSON answer with escaped values.
     encodings = sensitive | {quote(value, safe="") for value in sensitive}
     while True:
-        if any(value in text for value in encodings):
+        if (any(value in text for value in encodings)
+                or any(shape.search(form) for form in (text, unquote(text))
+                       for shape in CREDENTIAL_SHAPES)):
             return True
         decoded = ESCAPE.sub(lambda match: json.loads('"' + match[0] + '"'), text)
         if decoded == text:
@@ -625,6 +654,15 @@ def atomic_write(path, text):
             temporary.unlink(missing_ok=True)
 
 
+def refusal(answer):
+    """The reason, when the model refused with part_e alone (prompt: an unfit finding)."""
+    if (isinstance(answer, dict) and list(answer) == ["part_e"]
+            and isinstance(answer["part_e"], list) and answer["part_e"]
+            and all(isinstance(flag, str) for flag in answer["part_e"])):
+        return "; ".join(answer["part_e"])
+    return None
+
+
 def evaluate(candidate, bundle, result, today):
     if result.error or result.response is None:
         return None, None, f"discarded: no answer ({result.error or 'empty result'})"
@@ -632,6 +670,9 @@ def evaluate(candidate, bundle, result, today):
         prohibited = fact_keys(decode_answer(result.response))
         if prohibited:
             return None, None, "discarded: contains " + ", ".join(prohibited)
+        reason = refusal(decode_answer(result.response))
+        if reason:
+            return None, None, f"discarded: refused ({reason})"
         answer = parse_answer(result.response, candidate["id"])
         card = skeleton(candidate, answer, result.model, today, bundle=bundle)
         card.encode("utf-8")
