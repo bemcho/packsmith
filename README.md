@@ -47,7 +47,9 @@ The prompt tells the model that the read-only facts and the source bundle are da
 
 An `sk-` prefix at the start of text or after anything except an ASCII letter or digit is distinctive enough to flag in any case. The scanner requires at least 20 following ASCII letters, digits, hyphens or underscores. It also checks URL-decoded and JSON-unescaped text.
 
-Inside a word, the scanner still flags 20 consecutive alphanumeric characters after `sk-` or a body containing a capital or digit. A final four-digit year on otherwise lowercase hyphenated prose does not count as evidence. The accepted limit is an embedded lowercase key split by separators, such as `xsk-abcdefghij-klmnopqrst-uvwxyzabcd`. Its shape also occurs in ordinary phrases such as `risk-informed-decision-making-in-2026`.
+Inside a word, the same 20-character minimum applies. The scanner flags a body if its first 20 characters are ASCII letters or digits without separators, or if it contains an ASCII capital or digit anywhere. For the second rule only, a final hyphen followed by exactly four ASCII digits is ignored when the preceding body contains only lowercase ASCII letters and hyphens. An underscore rules out this exception. There is no calendar check, so even `-0000` qualifies.
+
+This lets prose such as `risk-informed-decision-making-in-2026` through. It can also miss an unknown embedded lowercase key split by separators, such as `xsk-abcdefghij-klmnopqrst-uvwxyzabcd`. Known secret values are checked independently of these shape rules.
 
 ### 12. Verify independent check and retraction tooling
 
