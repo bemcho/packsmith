@@ -42,12 +42,14 @@ SECRET_ENV_NAME = re.compile(r"(?:API_?KEY|ACCESS_TOKEN|AUTH_TOKEN|_SECRET(?:_KE
 MIN_SECRET_LEN = 8
 # The paper text is untrusted and the read-only sandbox can still read files, so an
 # injected instruction could make the model echo a credential it found on disk.
-# None of the shapes may need a word boundary: a prefix such as "x" must not hide a key.
+# At token start, "sk-" is unambiguous. Inside a word it can end "risk" or "task".
+# A trailing year alone is no evidence of a key in otherwise lowercase prose.
+TRAILING_YEAR_PROSE = r"[a-z-]+-[0-9]{4}(?![A-Za-z0-9_-])"
+API_KEY_BODY = r"[A-Za-z0-9_-]{20,}"
 CREDENTIAL_SHAPES = tuple(re.compile(pattern) for pattern in (
-    r"sk-[A-Za-z0-9]{20,}",  # API key without hyphens
-    # API key with hyphens or underscores. Plain hyphenated words ("risk-informed-decision-
-    # making-...") are all lowercase, so a digit or capital letter marks a key.
-    r"sk-(?=[A-Za-z0-9_-]*[0-9A-Z])[A-Za-z0-9_-]{20,}",
+    rf"(?<![A-Za-z0-9])sk-{API_KEY_BODY}",
+    r"sk-[A-Za-z0-9]{20,}",  # Also catch uninterrupted keys embedded in a word.
+    rf"sk-(?!{TRAILING_YEAR_PROSE})(?=[a-z_-]*[0-9A-Z]){API_KEY_BODY}",
     r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.",  # JWT
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
     r"AKIA[0-9A-Z]{16}",  # AWS access key id

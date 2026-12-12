@@ -21,6 +21,7 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests/fixtures"
 CANDIDATES = FIXTURES / "candidate.tsv"
 KEY_NAME = "PACKSMITH_TEST_KEY"
+LOWERCASE_KEY = "sk-" + "abcdefghij-klmnopqrst-uvwxyzabcd"
 SENTINEL_KEY = "sentinel-draft-key/test+42"
 CARD = "arxiv:2401.00001"
 STEM = "arxiv_2401.00001"
@@ -205,7 +206,8 @@ class DraftTests(unittest.TestCase):
                         self.assertNotIn(r"sentinel-draft-key\/", path.read_text())
 
     def test_credential_shapes_are_rejected_without_any_env_secret(self):
-        shapes = ("sk-" + "A1b2" * 6, "eyJ" + "a" * 12 + "." + "b" * 12 + ".sig",
+        shapes = ("sk-" + "A1b2" * 6, "sk-proj-" + "Ab3dEf" * 4,
+                  "eyJ" + "a" * 12 + "." + "b" * 12 + ".sig",
                   "-----BEGIN OPENSSH PRIVATE KEY-----", "AKIA" + "0Z" * 8, "ghp_" + "x9" * 16)
         for shape in shapes:
             with self.subTest(shape=shape[:6]):
@@ -220,6 +222,31 @@ class DraftTests(unittest.TestCase):
         for plain in ("A risk-informed-decision-making-under-uncertainty study",
                       "Winds of 40 m/s near the 60 N band", "the task-force reply"):
             self.assertFalse(contains_secret(plain, set()))
+
+    def test_lowercase_hyphenated_key_at_token_start(self):
+        for prefix in ("", "see ", '"', "key:", "key=", "line\n", "_"):
+            with self.subTest(prefix=prefix):
+                self.assertTrue(contains_secret(prefix + LOWERCASE_KEY, set()))
+
+    def test_lowercase_hyphenated_key_in_json(self):
+        payload = json.dumps({"value": LOWERCASE_KEY})
+        for text in (payload, payload.replace("-", r"\u002d")):
+            with self.subTest(text=text):
+                self.assertTrue(contains_secret(text, set()))
+
+    def test_embedded_hyphenated_keys_need_a_distinguishing_character(self):
+        for prefix in ("x", "7"):
+            with self.subTest(prefix=prefix):
+                self.assertFalse(contains_secret(prefix + LOWERCASE_KEY, set()))
+                self.assertTrue(contains_secret(prefix + LOWERCASE_KEY + "2", set()))
+
+    def test_hyphenated_prose_is_allowed(self):
+        for phrase in ("risk-informed-decision-making-in-2026",
+                       "task-oriented-dialogue-benchmarking-for-tides",
+                       "desk-based-research-summary-of-the-strait",
+                       "ask-me-anything-about-the-tide-tables-today"):
+            with self.subTest(phrase=phrase):
+                self.assertFalse(contains_secret(phrase, set()))
 
     def test_codex_echoing_a_credential_shape_is_rejected_before_persistence(self):
         jwt = "eyJ" + "a" * 12 + "." + "b" * 12 + ".sig"
