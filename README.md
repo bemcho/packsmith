@@ -34,7 +34,13 @@ A 429 or 503 with `Retry-After` is waited out (the longer of the configured dela
 GAME=${GAME:?set GAME to your aetherfall checkout}
 python3 sources.py --candidates candidates/pla.tsv
 python3 draft.py --candidates candidates/pla.tsv $(python3 -c 'import csv; print(" ".join(r["id"] for r in csv.DictReader(open("candidates/pla.tsv"), delimiter="\t") if r["shortlist"]))')
-cargo run --manifest-path "$GAME/Cargo.toml" -p af_packsmith -- check cards-src --data "$GAME/data" | tee reports/first-check.txt
+if cargo run --quiet --message-format=short --manifest-path "$GAME/Cargo.toml" -p af_packsmith -- check cards-src --data "$GAME/data" >reports/first-check.txt 2>&1; then
+    cat reports/first-check.txt
+else
+    status=$?
+    cat reports/first-check.txt
+    exit "$status"
+fi
 ```
 
 Use the resolved, verified CC BY/CC0 arXiv version when available. Other records use their arXiv metadata abstract. The journal DOI is bibliographic.
@@ -76,7 +82,7 @@ Curation uses the existing first attempt and allows one rewrite and re-check. Ke
 
 ```sh
 python3 primers.py --game "$GAME"
-cargo run --manifest-path "$GAME/Cargo.toml" -p af_packsmith -- check cards-src --data "$GAME/data"
+cargo run --quiet --message-format=short --manifest-path "$GAME/Cargo.toml" -p af_packsmith -- check cards-src --data "$GAME/data"
 ```
 
 ### 15. Build and verify the pack
@@ -86,10 +92,10 @@ From the game checkout, use approved card sources and matching evidence. Set `DA
 ```sh
 WORKSHOP=${WORKSHOP:?set WORKSHOP to this packsmith checkout}
 DATE=$(date +%F)
-cargo run -p af_packsmith -- check "$WORKSHOP/cards-src"
-cargo run -p af_packsmith -- build "$WORKSHOP/cards-src" --out packs/slice --version 0.1.0 --title "Aetherfall slice" --date "$DATE"
+cargo run --quiet --message-format=short -p af_packsmith -- check "$WORKSHOP/cards-src"
+cargo run --quiet --message-format=short -p af_packsmith -- build "$WORKSHOP/cards-src" --out packs/slice --version 0.1.0 --title "Aetherfall slice" --date "$DATE"
 R=$(mktemp -d)
-cargo run -p af_packsmith -- build "$WORKSHOP/cards-src" --out "$R/slice" --version 0.1.0 --title "Aetherfall slice" --date "$DATE"
+cargo run --quiet --message-format=short -p af_packsmith -- build "$WORKSHOP/cards-src" --out "$R/slice" --version 0.1.0 --title "Aetherfall slice" --date "$DATE"
 cmp packs/slice/cards.ron "$R/slice/cards.ron" &&
     cmp packs/slice/pack.ron "$R/slice/pack.ron" &&
     cmp packs/slice/CREDITS.md "$R/slice/CREDITS.md"
@@ -103,4 +109,4 @@ Back in the workshop, run `python3 measures.py checks reports/checks.tsv | tee r
 
 ### 16. Verify the pack in the game
 
-After M16 merges, use the game’s `m15-ship-pack` worktree. Identify the recordings that use the test pack with `cargo run -q -p af_headless -- test-pack --out target/test-pack` and the printed hash. Run `cargo run -p af_headless -- draws --tag <tag> --seeds 0..999` for each slice tag against the shipped pack. Run `cargo test -p af_headless --test draws` and the home recording tests after switching them to the shipped pack. After the shipped-pack switch, run `cargo run -p af_headless -- home-rerecord --all`, the pure-crate tests and the queued game gate and walk specified in the M15 plan.
+After M16 merges, use the game’s `m15-ship-pack` worktree. Identify the recordings that use the test pack with `cargo run --quiet --message-format=short -p af_headless -- test-pack --out target/test-pack` and the printed hash. Run `cargo run --quiet --message-format=short -p af_headless -- draws --tag <tag> --seeds 0..999` for each slice tag against the shipped pack. Run `cargo test -p af_headless --test draws` and the home recording tests after switching them to the shipped pack. After the shipped-pack switch, run `cargo run --quiet --message-format=short -p af_headless -- home-rerecord --all`, the pure-crate tests and the queued game gate and walk specified in the M15 plan.
