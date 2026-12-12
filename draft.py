@@ -42,14 +42,10 @@ SECRET_ENV_NAME = re.compile(r"(?:API_?KEY|ACCESS_TOKEN|AUTH_TOKEN|_SECRET(?:_KE
 MIN_SECRET_LEN = 8
 # The paper text is untrusted and the read-only sandbox can still read files, so an
 # injected instruction could make the model echo a credential it found on disk.
-# At token start, "sk-" is unambiguous. Inside a word it can end "risk" or "task".
-# A trailing year alone is no evidence of a key in otherwise lowercase prose.
-TRAILING_YEAR_PROSE = r"[a-z-]+-[0-9]{4}(?![A-Za-z0-9_-])"
-API_KEY_BODY = r"[A-Za-z0-9_-]{20,}"
+CREDENTIAL_RUN = re.compile(r"[A-Za-z0-9_-]{23,}")  # sk- plus at least 20 characters
+KEY_PREFIX = re.compile("sk-")
+TRAILING_YEAR_PROSE = re.compile(r"[a-z-]+-[0-9]{4}")
 CREDENTIAL_SHAPES = tuple(re.compile(pattern) for pattern in (
-    rf"(?<![A-Za-z0-9])sk-{API_KEY_BODY}",
-    r"sk-[A-Za-z0-9]{20,}",  # Also catch uninterrupted keys embedded in a word.
-    rf"sk-(?!{TRAILING_YEAR_PROSE})(?=[a-z_-]*[0-9A-Z]){API_KEY_BODY}",
     r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.",  # JWT
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
     r"AKIA[0-9A-Z]{16}",  # AWS access key id
@@ -129,6 +125,28 @@ def secrets(config):
                           or (SECRET_ENV_NAME.search(name) and len(value) >= MIN_SECRET_LEN))}
 
 
+def has_api_key(run):
+    first = run.find("sk-")
+    if first < 0 or len(run) - first < 23:
+        return False
+
+    # Later bodies are suffixes of the first, so check capitals and digits only once.
+    body = run[first + 3:]
+    if re.search(r"[A-Z0-9]", body) and not TRAILING_YEAR_PROSE.fullmatch(body):
+        return True
+    for prefix in KEY_PREFIX.finditer(run, first, len(run) - 20):
+        if prefix.start() == 0 or run[prefix.start() - 1] in "-_":
+            return True
+        if run[prefix.end():prefix.end() + 20].isalnum():
+            return True
+    return False
+
+
+def has_credential_shape(text):
+    return (any(has_api_key(match[0]) for match in CREDENTIAL_RUN.finditer(text))
+            or any(shape.search(text) for shape in CREDENTIAL_SHAPES))
+
+
 def contains_secret(text, sensitive):
     """True if text holds a known secret value or anything shaped like a credential."""
     if not text:
@@ -138,8 +156,7 @@ def contains_secret(text, sensitive):
     encodings = sensitive | {quote(value, safe="") for value in sensitive}
     while True:
         if (any(value in text for value in encodings)
-                or any(shape.search(form) for form in (text, unquote(text))
-                       for shape in CREDENTIAL_SHAPES)):
+                or any(has_credential_shape(form) for form in (text, unquote(text)))):
             return True
         decoded = ESCAPE.sub(lambda match: json.loads('"' + match[0] + '"'), text)
         if decoded == text:

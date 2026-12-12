@@ -6,6 +6,7 @@ from pathlib import Path
 import signal
 import subprocess
 from tempfile import TemporaryDirectory
+from time import process_time
 import tomllib
 import unittest
 from urllib.error import HTTPError
@@ -239,6 +240,29 @@ class DraftTests(unittest.TestCase):
             with self.subTest(prefix=prefix):
                 self.assertFalse(contains_secret(prefix + LOWERCASE_KEY, set()))
                 self.assertTrue(contains_secret(prefix + LOWERCASE_KEY + "2", set()))
+
+    def test_key_body_threshold_and_trailing_digits(self):
+        for prefix in ("sk-", "xsk-"):
+            for body in ("a" * 19, "abc-" + "a" * 14 + "2"):
+                with self.subTest(prefix=prefix, body=body):
+                    self.assertFalse(contains_secret(prefix + body, set()))
+                    self.assertTrue(contains_secret(prefix + body + "b", set()))
+        self.assertFalse(contains_secret("risk-" + "a" * 15 + "-0000", set()))
+        self.assertTrue(contains_secret("risk-" + "a" * 15 + "_0000", set()))
+        self.assertTrue(contains_secret("risk-" + "a" * 15 + "-00000", set()))
+        self.assertTrue(contains_secret("risk-" + "a" * 20 + "-0000", set()))
+
+    def test_repeated_embedded_prefixes_scale_linearly(self):
+        def scan(size):
+            text = "task-" * (size // 5)
+            start = process_time()
+            self.assertFalse(contains_secret(text, set()))
+            return process_time() - start
+
+        large = scan(32000)
+        self.assertLess(large, 0.5)
+        # Four times as much input, with headroom for timing noise.
+        self.assertLess(large, 8 * scan(8000) + 0.001)
 
     def test_hyphenated_prose_is_allowed(self):
         for phrase in ("risk-informed-decision-making-in-2026",
