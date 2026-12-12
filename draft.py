@@ -40,6 +40,7 @@ RUNTIME_VARS = ("PATH", "HOME", "CODEX_HOME", "USER", "LOGNAME", "LANG", "LC_ALL
 MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
 SECRET_ENV_NAME = re.compile(r"(?:API_?KEY|ACCESS_TOKEN|AUTH_TOKEN|_SECRET(?:_KEY)?$)", re.I)
 MIN_SECRET_LEN = 8
+MAX_DECODINGS = 8
 # The paper text is untrusted and the read-only sandbox can still read files, so an
 # injected instruction could make the model echo a credential it found on disk.
 CREDENTIAL_RUN = re.compile(r"[A-Za-z0-9_-]{23,}")  # sk- plus at least 20 characters
@@ -155,19 +156,23 @@ def contains_secret(text, sensitive):
 
     # A transport envelope may itself contain a JSON answer with escaped values.
     encodings = sensitive | {quote(value, safe="") for value in sensitive}
-    while True:
+    # Scan the original and up to eight decoded forms. Further changes are unsafe.
+    for _ in range(MAX_DECODINGS + 1):
         form = text
-        while True:
+        for _ in range(MAX_DECODINGS + 1):
             if any(value in form for value in encodings) or has_credential_shape(form):
                 return True
             unquoted = unquote(form)
             if unquoted == form:
                 break
             form = unquoted
+        else:
+            return True
         decoded = ESCAPE.sub(lambda match: json.loads('"' + match[0] + '"'), text)
         if decoded == text:
             return False
         text = decoded
+    return True
 
 
 def codex_argv(config, result_path):

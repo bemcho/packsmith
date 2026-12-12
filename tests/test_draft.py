@@ -264,17 +264,34 @@ class DraftTests(unittest.TestCase):
         self.assertTrue(contains_secret("risk-" + "a" * 15 + "-00000", set()))
         self.assertTrue(contains_secret("risk-" + "a" * 20 + "-0000", set()))
 
-    def test_repeated_embedded_prefixes_scale_linearly(self):
+    def assert_linear_scan(self, make_text, expected):
         def scan(size):
-            text = "task-" * (size // 5)
+            text = make_text(size)
             start = process_time()
-            self.assertFalse(contains_secret(text, set()))
-            return process_time() - start
+            result = contains_secret(text, set())
+            return process_time() - start, result
 
-        large = scan(32000)
+        small, small_result = scan(8000)
+        large, large_result = scan(32000)
         self.assertLess(large, 0.5)
         # Four times as much input, with headroom for timing noise.
-        self.assertLess(large, 8 * scan(8000) + 0.001)
+        self.assertLess(large, 8 * small + 0.001)
+        self.assertEqual((small_result, large_result), (expected, expected))
+
+    def test_repeated_embedded_prefixes_scale_linearly(self):
+        self.assert_linear_scan(lambda size: "task-" * (size // 5), expected=False)
+
+    def test_nested_percent_escapes_scale_linearly(self):
+        self.assert_linear_scan(lambda size: "%" + "25" * (size // 2), expected=True)
+
+    def test_nested_json_escapes_scale_linearly(self):
+        self.assert_linear_scan(lambda size: "\\" + "u005c" * (size // 5), expected=True)
+
+    def test_decoding_allows_eight_layers_and_rejects_a_ninth(self):
+        for start, layer in (("%", "25"), ("\\", "u005c")):
+            with self.subTest(layer=layer):
+                self.assertFalse(contains_secret(start + layer * 8, set()))
+                self.assertTrue(contains_secret(start + layer * 9, set()))
 
     def test_hyphenated_prose_is_allowed(self):
         for phrase in ("risk-informed-decision-making-in-2026",
