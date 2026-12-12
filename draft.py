@@ -43,11 +43,14 @@ MIN_SECRET_LEN = 8
 MAX_DECODINGS = 8
 # The paper text is untrusted and the read-only sandbox can still read files, so an
 # injected instruction could make the model echo a credential it found on disk.
-CREDENTIAL_RUN = re.compile(r"[A-Za-z0-9_-]{23,}")  # sk- plus at least 20 characters
+CREDENTIAL_CHAR = r"[A-Za-z0-9_-]"
+MIN_JWT_HEADER = len("eyJ") + 10
+JWT_RUN = re.compile(CREDENTIAL_CHAR + rf"{{{MIN_JWT_HEADER},}}")
+JWT_PAYLOAD = re.compile(r"\." + CREDENTIAL_CHAR + r"{10,}\.")
+CREDENTIAL_RUN = re.compile(CREDENTIAL_CHAR + r"{23,}")  # sk- plus at least 20 characters
 KEY_PREFIX = re.compile("sk-")
 TRAILING_YEAR_PROSE = re.compile(r"[a-z-]+-[0-9]{4}")
 CREDENTIAL_SHAPES = tuple(re.compile(pattern) for pattern in (
-    r"eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.",  # JWT
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
     r"AKIA[0-9A-Z]{16}",  # AWS access key id
     r"gh[pousr]_[A-Za-z0-9]{30,}",  # GitHub token
@@ -144,8 +147,18 @@ def has_api_key(run):
     return False
 
 
+def has_jwt(text):
+    # Later eyJ prefixes share the same payload and have shorter headers.
+    for run in JWT_RUN.finditer(text):
+        first = text.find("eyJ", run.start(), run.end())
+        if first >= 0 and run.end() - first >= MIN_JWT_HEADER and JWT_PAYLOAD.match(text, run.end()):
+            return True
+    return False
+
+
 def has_credential_shape(text):
     return (any(has_api_key(match[0]) for match in CREDENTIAL_RUN.finditer(text))
+            or has_jwt(text)
             or any(shape.search(text) for shape in CREDENTIAL_SHAPES))
 
 

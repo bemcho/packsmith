@@ -281,6 +281,19 @@ class DraftTests(unittest.TestCase):
     def test_repeated_embedded_prefixes_scale_linearly(self):
         self.assert_linear_scan(lambda size: "task-" * (size // 5), expected=False)
 
+    def test_repeated_jwt_prefixes_scale_linearly(self):
+        self.assert_linear_scan(lambda size: "eyJ" * (size // 3), expected=False)
+
+    def test_jwt_segments_and_embedded_prefixes(self):
+        header = "eyJ" + "a" * 10
+        payload = "b" * 10
+        self.assertTrue(contains_secret("prefix" + header + "." + payload + ".", set()))
+        self.assertTrue(contains_secret("eyJ" * 5 + "." + payload + ".", set()))
+        for text in (header[:-1] + "." + payload + ".", header + "." + payload[:-1] + ".",
+                     header + "." + payload, header + "!" + "." + payload + "."):
+            with self.subTest(text=text):
+                self.assertFalse(contains_secret(text, set()))
+
     def test_nested_percent_escapes_scale_linearly(self):
         self.assert_linear_scan(lambda size: "%" + "25" * (size // 2), expected=True)
 
