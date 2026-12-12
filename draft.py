@@ -155,9 +155,14 @@ def contains_secret(text, sensitive):
     # A transport envelope may itself contain a JSON answer with escaped values.
     encodings = sensitive | {quote(value, safe="") for value in sensitive}
     while True:
-        if (any(value in text for value in encodings)
-                or any(has_credential_shape(form) for form in (text, unquote(text)))):
-            return True
+        form = text
+        while True:
+            if any(value in form for value in encodings) or has_credential_shape(form):
+                return True
+            unquoted = unquote(form)
+            if unquoted == form:
+                break
+            form = unquoted
         decoded = ESCAPE.sub(lambda match: json.loads('"' + match[0] + '"'), text)
         if decoded == text:
             return False

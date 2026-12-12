@@ -224,6 +224,18 @@ class DraftTests(unittest.TestCase):
                       "Winds of 40 m/s near the 60 N band", "the task-force reply"):
             self.assertFalse(contains_secret(plain, set()))
 
+    def test_url_decoding_checks_known_values_and_shapes_at_each_layer(self):
+        for text in ("example%2fvalue", "%65xample/value", "example%252fvalue",
+                     r"example%2fvalue", "%2573k-" + "a" * 20):
+            with self.subTest(text=text):
+                self.assertTrue(contains_secret(text, {"example/value"}))
+        self.assertTrue(contains_secret("example%252fvalue", {"example%2fvalue"}))
+
+    def test_unchanged_url_text_is_scanned_once(self):
+        with patch("draft.has_credential_shape", return_value=False) as scan:
+            self.assertFalse(contains_secret("plain text", set()))
+            scan.assert_called_once_with("plain text")
+
     def test_lowercase_hyphenated_key_at_token_start(self):
         for prefix in ("", "see ", '"', "key:", "key=", "line\n", "_"):
             with self.subTest(prefix=prefix):
