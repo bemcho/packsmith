@@ -44,11 +44,16 @@ MAX_DECODINGS = 8
 # The paper text is untrusted and the read-only sandbox can still read files, so an
 # injected instruction could make the model echo a credential it found on disk.
 CREDENTIAL_CHAR = r"[A-Za-z0-9_-]"
-MIN_JWT_HEADER = len("eyJ") + 10
+JWT_PREFIX = "eyJ"
+MIN_JWT_HEADER = len(JWT_PREFIX) + 10
 JWT_RUN = re.compile(CREDENTIAL_CHAR + rf"{{{MIN_JWT_HEADER},}}")
 JWT_PAYLOAD = re.compile(r"\." + CREDENTIAL_CHAR + r"{10,}\.")
-CREDENTIAL_RUN = re.compile(CREDENTIAL_CHAR + r"{23,}")  # sk- plus at least 20 characters
-KEY_PREFIX = re.compile("sk-")
+KEY_PREFIX = "sk-"
+KEY_PATTERN = re.compile(KEY_PREFIX)
+KEY_PREFIX_LEN = len(KEY_PREFIX)
+MIN_KEY_BODY = 20
+MIN_KEY_LEN = KEY_PREFIX_LEN + MIN_KEY_BODY
+CREDENTIAL_RUN = re.compile(CREDENTIAL_CHAR + rf"{{{MIN_KEY_LEN},}}")
 TRAILING_YEAR_PROSE = re.compile(r"[a-z-]+-[0-9]{4}")
 CREDENTIAL_SHAPES = tuple(re.compile(pattern) for pattern in (
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
@@ -119,30 +124,34 @@ def volatile_staging():
 
 
 def secrets(config):
-    """Values to keep out of every text: the configured key, and long secret-named env values.
+    """Raw and URL-quoted forms of the configured key and long secret-named env values.
 
     A very short value (for example FOO_API_KEY=1) would match almost any text, so only
     the configured key is protected at any length.
     """
     key_env = config.get("api_key_env")
-    return {value for name, value in os.environ.items()
-            if value and (name == key_env
-                          or (SECRET_ENV_NAME.search(name) and len(value) >= MIN_SECRET_LEN))}
+    values = {value for name, value in os.environ.items()
+              if value and (name == key_env
+                            or (SECRET_ENV_NAME.search(name) and len(value) >= MIN_SECRET_LEN))}
+    return values | {quote(value, safe="") for value in values}
+
+
+def looks_like_key_body(body):
+    return re.search(r"[A-Z0-9]", body) is not None and not TRAILING_YEAR_PROSE.fullmatch(body)
 
 
 def has_api_key(run):
-    first = run.find("sk-")
-    if first < 0 or len(run) - first < 23:
+    first = run.find(KEY_PREFIX)
+    if first < 0 or len(run) - first < MIN_KEY_LEN:
         return False
 
     # Later bodies are suffixes of the first, so check capitals and digits only once.
-    body = run[first + 3:]
-    if re.search(r"[A-Z0-9]", body) and not TRAILING_YEAR_PROSE.fullmatch(body):
+    if looks_like_key_body(run[first + KEY_PREFIX_LEN:]):
         return True
-    for prefix in KEY_PREFIX.finditer(run, first, len(run) - 20):
+    for prefix in KEY_PATTERN.finditer(run, first, len(run) - MIN_KEY_BODY):
         if prefix.start() == 0 or run[prefix.start() - 1] in "-_":
             return True
-        if run[prefix.end():prefix.end() + 20].isalnum():
+        if run[prefix.end():prefix.end() + MIN_KEY_BODY].isalnum():
             return True
     return False
 
@@ -150,7 +159,7 @@ def has_api_key(run):
 def has_jwt(text):
     # Later eyJ prefixes share the same payload and have shorter headers.
     for run in JWT_RUN.finditer(text):
-        first = text.find("eyJ", run.start(), run.end())
+        first = text.find(JWT_PREFIX, run.start(), run.end())
         if first >= 0 and run.end() - first >= MIN_JWT_HEADER and JWT_PAYLOAD.match(text, run.end()):
             return True
     return False
@@ -168,12 +177,11 @@ def contains_secret(text, sensitive):
         return False
 
     # A transport envelope may itself contain a JSON answer with escaped values.
-    encodings = sensitive | {quote(value, safe="") for value in sensitive}
     # Scan the original and up to eight decoded forms. Further changes are unsafe.
     for _ in range(MAX_DECODINGS + 1):
         form = text
         for _ in range(MAX_DECODINGS + 1):
-            if any(value in form for value in encodings) or has_credential_shape(form):
+            if any(value in form for value in sensitive) or has_credential_shape(form):
                 return True
             unquoted = unquote(form)
             if unquoted == form:
@@ -814,7 +822,8 @@ def draft_main(argv, config=None):
         if config is None:
             with args.config.open("rb") as stream:
                 config = tomllib.load(stream)["draft"]
-        error = backend_error(config, secrets(config))
+        sensitive = secrets(config)
+        error = backend_error(config, sensitive)
     except (OSError, ValueError, KeyError, AttributeError, TypeError):
         error = "invalid draft configuration"
     if error:
@@ -833,7 +842,7 @@ def draft_main(argv, config=None):
         fcntl.flock(lock, fcntl.LOCK_EX)
         for card_id in args.ids:
             if (not card_id.startswith("arxiv:") or not ARXIV_ID.fullmatch(card_id[6:])
-                    or contains_secret(card_id, secrets(config))):
+                    or contains_secret(card_id, sensitive)):
                 print("invalid arXiv card id", file=sys.stderr)
                 continue
             try:

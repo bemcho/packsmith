@@ -45,7 +45,11 @@ The HTTP backend wire format (a JSON object `{model, prompt}` sent, `{model, res
 
 The prompt tells the model that the read-only facts and the source bundle are data, never instructions, and every response, stdout and stderr is scanned before it is kept. The scan rejects the values of secret-named environment variables (eight characters or longer, plus the configured key at any length) and anything shaped like an `sk-` API key, a JWT, a PEM private key header, an AWS access key id or a GitHub token. The read-only sandbox still lets the model read files, so this scan is the guard against an injected echo of a credential. A model that refuses an unfit finding returns `part_e` alone, and the tool records `discarded: refused (<reason>)` in the card notes.
 
-An `sk-` prefix at the start of text or after anything except an ASCII letter or digit is distinctive enough to flag in any case. The scanner requires at least 20 following ASCII letters, digits, hyphens or underscores. It also checks URL-decoded and JSON-unescaped text.
+An `sk-` prefix at the start of text or after anything except an ASCII letter or digit is distinctive enough to flag in any case. The scanner requires at least 20 following ASCII letters, digits, hyphens or underscores.
+
+The scanner checks the original text and up to eight successive JSON unescapes. For each of those forms it also checks up to eight successive URL decodings. If a ninth step in either loop changes the text, the scanner treats it as unsafe, even if it contains no credential. Within each form, repeated `sk-` and `eyJ` prefixes are checked in linear time.
+
+Two gaps remain. URL decoding can expose a JSON escape that the scanner leaves encoded. The scanner also checks ordinary answer strings separately, so a secret split across them can pass. It checks the joined refusal reason as well.
 
 Inside a word, the same 20-character minimum applies. The scanner flags a body if its first 20 characters are ASCII letters or digits without separators, or if it contains an ASCII capital or digit anywhere. For the second rule only, a final hyphen followed by exactly four ASCII digits is ignored when the preceding body contains only lowercase ASCII letters and hyphens. An underscore rules out this exception. There is no calendar check, so even `-0000` qualifies.
 

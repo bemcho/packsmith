@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 
 from draft import (
     attribution, byline, contains_secret, draft_main, fact_keys, is_tmpfs, notes, parse_answer,
-    prompt, read_candidate, ron_str, send, skeleton, volatile_staging,
+    prompt, read_candidate, ron_str, secrets, send, skeleton, volatile_staging,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -231,10 +231,16 @@ class DraftTests(unittest.TestCase):
                 self.assertTrue(contains_secret(text, {"example/value"}))
         self.assertTrue(contains_secret("example%252fvalue", {"example%2fvalue"}))
 
-    def test_unchanged_url_text_is_scanned_once(self):
-        with patch("draft.has_credential_shape", return_value=False) as scan:
-            self.assertFalse(contains_secret("plain text", set()))
-            scan.assert_called_once_with("plain text")
+    def test_unchanged_url_text_is_safe(self):
+        for text in ("plain text", "100% complete", "%zz"):
+            self.assertFalse(contains_secret(text, set()))
+
+    def test_secret_values_include_url_encodings(self):
+        with patch.dict(os.environ, {KEY_NAME: "example/value"}, clear=True):
+            self.assertEqual(secrets({"api_key_env": KEY_NAME}), {"example/value", "example%2Fvalue"})
+
+    def test_later_key_prefix_can_start_a_distinct_token(self):
+        self.assertTrue(contains_secret("task-oriented-" + LOWERCASE_KEY, set()))
 
     def test_lowercase_hyphenated_key_at_token_start(self):
         for prefix in ("", "see ", '"', "key:", "key=", "line\n", "_"):
