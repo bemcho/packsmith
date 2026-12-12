@@ -51,7 +51,8 @@ CREDENTIAL_SHAPES = tuple(re.compile(pattern) for pattern in (
     r"AKIA[0-9A-Z]{16}",  # AWS access key id
     r"gh[pousr]_[A-Za-z0-9]{30,}",  # GitHub token
 ))
-ESCAPE = re.compile(r'\\(?:u[0-9a-fA-F]{4}|["/\\bfnrt])')
+ESCAPE = re.compile(r'\\u[dD][89aAbB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}'
+                    r'|\\(?:u[0-9a-fA-F]{4}|["/\\bfnrt])')
 HTTP_HEADER = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
 
 
@@ -223,7 +224,7 @@ def codex_draft(config, prompt_text, run, sensitive):
             response = result_path.read_bytes().decode("utf-8")
             if not response.strip():
                 return DraftResult(error="empty result", called=True)
-            if contains_secret(response, sensitive):
+            if unsafe_response(response, sensitive):
                 return DraftResult(error="unsafe response", called=True)
             return DraftResult(response, requested_label(model), called=True)
     except subprocess.TimeoutExpired:
@@ -311,7 +312,7 @@ def http_draft(config, prompt_text, sensitive):
     model = data.get("model")
     if not isinstance(model, str) or not MODEL_ID.fullmatch(model):
         return DraftResult(error="missing runtime model", called=True)
-    if any(contains_secret(value, sensitive) for value in (data["response"], model)):
+    if contains_secret(model, sensitive) or unsafe_response(data["response"], sensitive):
         return DraftResult(error="unsafe response", called=True)
     try:
         data["response"].encode("utf-8")
@@ -364,6 +365,32 @@ def decode_answer(text):
         return obj
 
     return json.loads(text, object_pairs_hook=unique_fields)
+
+
+def answer_strings(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for key, item in value.items():
+            yield key
+            yield from answer_strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from answer_strings(item)
+
+
+def unsafe_response(text, sensitive):
+    if contains_secret(text, sensitive):
+        return True
+    try:
+        answer = decode_answer(text)
+        return (contains_secret(refusal(answer), sensitive)
+                or any(contains_secret(value, sensitive) for value in answer_strings(answer)))
+    except ValueError:
+        # Keep safe malformed responses for the normal evaluation diagnostic.
+        return False
+    except RecursionError:
+        return True
 
 
 def parse_answer(text, card_id):
@@ -692,10 +719,11 @@ def evaluate(candidate, bundle, result, today):
     if result.error or result.response is None:
         return None, None, f"discarded: no answer ({result.error or 'empty result'})"
     try:
-        prohibited = fact_keys(decode_answer(result.response))
+        decoded = decode_answer(result.response)
+        prohibited = fact_keys(decoded)
         if prohibited:
             return None, None, "discarded: contains " + ", ".join(prohibited)
-        reason = refusal(decode_answer(result.response))
+        reason = refusal(decoded)
         if reason:
             return None, None, f"discarded: refused ({reason})"
         answer = parse_answer(result.response, candidate["id"])

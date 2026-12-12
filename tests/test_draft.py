@@ -323,6 +323,29 @@ class DraftTests(unittest.TestCase):
         self.assertLess(statement, text.index("### Read-only facts"))
         self.assertIn("Never read", text[statement:text.index("### Read-only facts")])
 
+    def test_surrogate_pair_in_refusal_is_rejected_before_persistence(self):
+        key = "example-🌊-value"
+        refusal = json.dumps({"part_e": ["Cannot use " + key]})
+        with TemporaryDirectory() as root, patch.dict(os.environ, {KEY_NAME: key}):
+            status, _, _ = cli(root, fake_codex(refusal), dict(config(), api_key_env=KEY_NAME))
+            self.assertEqual(status, 1)
+            self.assertIn("unsafe response", notes_path(root).read_text())
+            drafts = Path(root) / "drafts"
+            attempt = json.loads((drafts / (STEM + ".1.attempt.json")).read_text())
+            self.assertIsNone(attempt["response_path"])
+            self.assertNotIn(key, attempt["error"])
+            self.assertNotIn(key, notes_path(root).read_text())
+            self.assertFalse(list(drafts.glob("*.txt")))
+        self.assertTrue(contains_secret(refusal, {key}))
+
+    def test_decoded_refusal_is_scanned_before_saving_the_answer(self):
+        key = "first flag; second flag"
+        refusal = json.dumps({"part_e": key.split("; ")})
+        with TemporaryDirectory() as root, patch.dict(os.environ, {KEY_NAME: key}):
+            cli(root, fake_codex(refusal), dict(config(), api_key_env=KEY_NAME))
+            self.assertIn("unsafe response", notes_path(root).read_text())
+            self.assertFalse(list((Path(root) / "drafts").glob("*.txt")))
+
     def test_a_refusal_is_recorded_with_its_reason(self):
         refusal = json.dumps({"part_e": ["Cannot explain this inside the paper's limits."]})
         with TemporaryDirectory() as root:
