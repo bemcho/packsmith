@@ -1,0 +1,134 @@
+{
+  "part_a": {
+    "known": "Observers could see storms move but did not know when they would turn.",
+    "found": "The wind changed before the storm turned. Repeated images revealed the change.",
+    "matters": "Watching the wind may therefore give an earlier clue to a turn.",
+    "terms": []
+  },
+  "part_b": [
+    {
+      "sentence": "Observers could see storms move but did not know when they would turn.",
+      "quote": "Winds changed before the storm moved.",
+      "place": "Abstract"
+    },
+    {
+      "sentence": "The wind changed before the storm turned.",
+      "quote": "Winds changed before the storm moved.",
+      "place": "Abstract"
+    },
+    {
+      "sentence": "Repeated images revealed the change.",
+      "quote": "Repeated images showed the change before the storm turned.",
+      "place": "Abstract"
+    },
+    {
+      "sentence": "Watching the wind may therefore give an earlier clue to a turn.",
+      "quote": "Repeated images showed the change before the storm turned.",
+      "place": "Abstract"
+    }
+  ],
+  "part_c": {
+    "tags": [
+      {
+        "tag": "weather",
+        "reason": "It tracks storm motion."
+      },
+      {
+        "tag": "climate",
+        "reason": "Winds also shape long-term patterns."
+      }
+    ],
+    "second_tag": null,
+    "prior_ideas": []
+  },
+  "part_d": {
+    "name": "Turning Winds",
+    "bridge": "Hearthkeel's watchers read shifts in wind before moving the shutters.",
+    "uses": [
+      {
+        "object": {
+          "Method": "Wind comparison"
+        },
+        "first_use": "The watchers compare the last two wind readings before each study.",
+        "effects": [
+          {
+            "AetherDiscount": {
+              "target": "Studies",
+              "percent": 10
+            }
+          },
+          {
+            "GleanPerDay": 1
+          }
+        ],
+        "measures": [
+          [
+            "Hearth",
+            -1,
+            30
+          ]
+        ],
+        "gains": "Studies cost less and more Aether comes in each day."
+      },
+      {
+        "object": {
+          "Service": "Early warning"
+        },
+        "first_use": "The watchers tell households to close shutters when the wind turns.",
+        "effects": [],
+        "measures": [
+          [
+            "Hearth",
+            2,
+            "Perm"
+          ],
+          [
+            "Share",
+            1,
+            "Perm"
+          ],
+          [
+            "Guard",
+            -1,
+            "Perm"
+          ]
+        ],
+        "gains": "More homes stay sheltered, while fewer hands stand watch."
+      },
+      {
+        "object": {
+          "Work": "Sheltered drains"
+        },
+        "first_use": "Crews clear the drains on the side the changing wind is about to strike.",
+        "effects": [
+          {
+            "RemainingOnce": 4
+          }
+        ],
+        "measures": [
+          [
+            "Ground",
+            2,
+            "Perm"
+          ],
+          [
+            "Hearth",
+            -1,
+            "Perm"
+          ]
+        ],
+        "gains": "The drains spare four cores once and protect the ground at a cost in comfort."
+      }
+    ],
+    "common_use": {
+      "object": "Common",
+      "first_use": "Read the wind twice before closing the shutters.",
+      "effects": [
+        "Text"
+      ],
+      "measures": [],
+      "gains": "The watchers can explain the change of plan."
+    }
+  },
+  "part_e": []
+}

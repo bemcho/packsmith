@@ -1,0 +1,6 @@
+papers/
+source-bundles/
+.env
+*.key
+__pycache__/
+*.tmp

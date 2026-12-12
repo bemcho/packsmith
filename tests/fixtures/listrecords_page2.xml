@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
+  <ListRecords>
+    <record>
+      <header><identifier>oai:arXiv.org:2401.00004</identifier><datestamp>2024-02-04</datestamp></header>
+      <metadata><arXiv xmlns="http://arxiv.org/OAI/arXiv/">
+        <authors><author><keyname>Example</keyname><forenames>Ada</forenames></author></authors>
+        <id>2401.00004</id>
+        <created>2024-01-10</created>
+        <title>A withdrawn paper</title>
+        <categories>astro-ph.EP</categories>
+        <comments>This paper has been withdrawn by the authors.</comments>
+        <abstract>A cyclone.</abstract>
+      </arXiv></metadata>
+    </record>
+    <record>
+      <header><identifier>oai:arXiv.org:2401.00005</identifier><datestamp>2021-08-03</datestamp></header>
+      <metadata><arXiv xmlns="http://arxiv.org/OAI/arXiv/">
+        <authors><author><keyname>Example</keyname><forenames>Ada</forenames></author></authors>
+        <id>2401.00005</id>
+        <created>2014-05-02</created>
+        <title>An old paper</title>
+        <categories>astro-ph.EP</categories>
+        <abstract>Clouds.</abstract>
+      </arXiv></metadata>
+    </record>
+    <resumptionToken/>
+  </ListRecords>
+</OAI-PMH>
