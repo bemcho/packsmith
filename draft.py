@@ -18,9 +18,13 @@ import tempfile
 import tomllib
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlsplit
-from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+from urllib.request import ProxyHandler, Request, build_opener
 
-from sources import ARXIV_ID, METADATA_LICENCE, METADATA_LICENCE_URL, open_licence, source_bundle
+from attempts import attempt_file, card_stem, first_attempt_recorded, next_attempt_number
+from sources import (
+    ARXIV_ID, METADATA_LICENCE, METADATA_LICENCE_URL, NoRedirect, atomic_write, open_licence,
+    save_bundle, source_bundle,
+)
 
 
 PROMPT_PATH = Path(__file__).resolve().parent / "prompts/draft_v1.md"
@@ -259,11 +263,6 @@ def codex_draft(config, prompt_text, run, sensitive):
         return DraftResult(error="unreadable result", called=called)
     except (OSError, RuntimeError, ValueError):
         return DraftResult(error="Codex or staging unavailable", called=called)
-
-
-class NoRedirect(HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        return None
 
 
 def http_open(request, timeout):
@@ -719,18 +718,6 @@ def notes(candidate, answer, config, today):
     return "state: drafted\n\n" + note_entry(1, today, bundle.mode, answer)
 
 
-def atomic_write(path, text):
-    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=path.parent,
-                                     prefix=".", suffix=".tmp", delete=False) as stream:
-        temporary = Path(stream.name)
-        try:
-            stream.write(text)
-            stream.close()
-            temporary.replace(path)
-        finally:
-            temporary.unlink(missing_ok=True)
-
-
 def refusal(answer):
     """The reason, when the model refused with part_e alone (prompt: an unfit finding)."""
     if (isinstance(answer, dict) and list(answer) == ["part_e"]
@@ -761,14 +748,26 @@ def evaluate(candidate, bundle, result, today):
         return None, None, "discarded: unreadable answer (invalid JSON or card fields)"
 
 
+class SourceRefused(ValueError):
+    """The source bundle may not be saved or sent; the message is the safe reason."""
+
+
+def prepared_bundle(candidate, config, root):
+    """The candidate's source bundle, saved under source-bundles/ once it is shown secret-free."""
+    bundle = source_bundle(candidate, config, root / "papers")
+    if contains_secret(bundle.canonical_json(), secrets(config)):
+        raise SourceRefused("source bundle contains a secret")
+    save_bundle(root / "source-bundles", bundle)
+    return bundle
+
+
 def run_attempt(card_id, candidates, root, drafts, config, today):
-    stem = card_id.replace(":", "_").replace("/", "_")
-    number = 1
-    while (drafts / f"{stem}.{number}.attempt.json").exists():
-        number += 1
-    attempt_file = drafts / f"{stem}.{number}.attempt.json"
+    """Record the next attempt for this card, numbered from the first free number."""
+    stem = card_stem(card_id)
+    number = next_attempt_number(drafts, card_id)
+    attempt_path = attempt_file(drafts, card_id, number)
     attempt = DraftAttempt(card_id, number, error="interrupted attempt")
-    atomic_write(attempt_file, json.dumps(asdict(attempt), indent=2) + "\n")
+    atomic_write(attempt_path, json.dumps(asdict(attempt), indent=2) + "\n")
     field = "PLA"
     bundle, answer, card = None, None, None
     try:
@@ -776,7 +775,7 @@ def run_attempt(card_id, candidates, root, drafts, config, today):
         if candidate.get("fields") in FIELDS:
             field = candidate["fields"]
         validate_candidate(candidate, card_id)
-        bundle = source_bundle(candidate, config, root / "papers")
+        bundle = prepared_bundle(candidate, config, root)
         attempt.bundle_digest = bundle.digest
         result = send(config, compose_prompt(bundle))
         attempt.draft_runs = int(result.called)
@@ -787,6 +786,8 @@ def run_attempt(card_id, candidates, root, drafts, config, today):
                 stream.write(result.response)
             attempt.response_path = str(response.relative_to(root))
         answer, card, attempt.error = evaluate(candidate, bundle, result, today)
+    except SourceRefused as refused:
+        attempt.error = f"discarded: {refused}"
     except (OSError, ValueError, csv.Error):
         attempt.error = "discarded: invalid candidate, source or attempt file"
 
@@ -805,7 +806,7 @@ def run_attempt(card_id, candidates, root, drafts, config, today):
         previous += "\n"
     entry = note_entry(number, today, bundle.mode if bundle else "unavailable", answer, attempt.error)
     atomic_write(note_path, f"state: {state}\n{previous}\n{entry}")
-    atomic_write(attempt_file, json.dumps(asdict(attempt), indent=2) + "\n")
+    atomic_write(attempt_path, json.dumps(asdict(attempt), indent=2) + "\n")
     if attempt.error == "discarded: invalid candidate, source or attempt file":
         print(f"{card_id}: invalid candidate, source or attempt file", file=sys.stderr)
     return card is not None
@@ -830,7 +831,7 @@ def draft_main(argv, config=None):
         print(error, file=sys.stderr)
         return 2
 
-    drafted = 0
+    drafted = skipped = 0
     drafts = args.root / "drafts"
     try:
         drafts.mkdir(parents=True, exist_ok=True)
@@ -845,6 +846,10 @@ def draft_main(argv, config=None):
                     or contains_secret(card_id, sensitive)):
                 print("invalid arXiv card id", file=sys.stderr)
                 continue
+            if first_attempt_recorded(drafts, card_id):
+                print(f"{card_id}: first attempt already recorded; skipped", file=sys.stderr)
+                skipped += 1
+                continue
             try:
                 drafted += run_attempt(card_id, args.candidates, args.root, drafts, config,
                                        date.today().isoformat())
@@ -852,8 +857,9 @@ def draft_main(argv, config=None):
                 print(f"{card_id}: cannot write draft artifacts", file=sys.stderr)
     finally:
         os.close(lock)
-    failed = len(args.ids) - drafted
-    print(f"drafted {drafted} of {len(args.ids)} candidates; {failed} failed")
+    total = len(args.ids) - skipped
+    failed = total - drafted
+    print(f"drafted {drafted} of {total} candidates; {failed} failed")
     return int(bool(failed))
 
 
