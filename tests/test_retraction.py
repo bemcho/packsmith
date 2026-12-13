@@ -231,6 +231,15 @@ class Retraction(unittest.TestCase):
         self.assertTrue(is_date("2024-02-29"))
         self.assertFalse(is_date("2026-02-29"))
 
+    def test_only_the_exact_written_form_is_a_date(self):
+        # The rule is harvest.iso_date's: other ISO 8601 spellings that parse are still refused.
+        for other_form in ("20261213", "2026-W50-6", "2026-12-13\n", " 2026-12-13", "2026-12-1"):
+            with self.subTest(other_form):
+                self.assertFalse(is_date(other_form))
+        for not_text in (None, 20261213, b"2026-12-13"):
+            with self.subTest(not_text):
+                self.assertFalse(is_date(not_text))
+
     def test_failed_transports_are_failed_lookups_not_clean(self):
         for failure in (NotFound("HTTP 404"), TransportFailed("down"), HTTPException("closed"),
                         TimeoutError("slow"), URLError("dns")):

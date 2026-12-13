@@ -33,6 +33,7 @@ Return exactly one JSON object with exactly these two keys. No other text, no co
 - `status` is `supported` when the bundle says what the sentence says, `partly` when the bundle supports only part of it, and `not found` when the bundle does not support it.
 - `limit_preserved` is `true` only when the sentence keeps the paper's own limits ("in a simulation", "suggests", "in mice") and claims nothing stronger than the paper. A `partly` row may stay `true` only when the supported part keeps its limits and the sentence adds no stronger claim. Otherwise it is `false`.
 - `reason` is one short sentence saying why.
+- Keep every `reason` and `source_location` under 500 characters; a longer one makes the whole result invalid.
 
 **`checklist_findings`.** Exactly one row for each of these 18 numbers, and for no other number. `status` is `pass`, `fail` or `not-applicable`; `reason` is one short sentence that names what you checked. Use `pass` only when the check is fully met.
 

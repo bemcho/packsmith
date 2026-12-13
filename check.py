@@ -7,6 +7,7 @@ argv and keeps every raw reply inside one private tmpfs staging root that is rem
 """
 
 from collections import Counter
+from contextlib import suppress
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
@@ -14,10 +15,14 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 
 from attempts import card_stem
-from draft import MODEL_ID, contains_secret, decode_answer, secrets, unsafe_response, volatile_staging
+from draft import (
+    MODEL_ID, contains_secret, decode_answer, is_positive_seconds, secrets, unsafe_response,
+    volatile_staging,
+)
 from retraction import is_date
 from shortlist import HEALTH_EXCLUSIONS, NEVER_LIST
 from sources import lookup_date
@@ -30,6 +35,15 @@ PROBE_TIMEOUT_S = 30
 MAX_REPORT_BYTES = 8 * 1024 * 1024
 MAX_FINDING_ROWS = 200
 MAX_REPORTED_PROBLEMS = 5
+# A sanity ceiling on `cap`, set by the r037 fix round: far above one check's real cost, so it
+# catches a slipped decimal point (a cap of 5000), not a budget. The wrapper's monthly ledger
+# remains the budget.
+MAX_CAP_USD = Decimal(1000)
+# The longest `reason` or `source_location` kept, in characters. check_v1.md asks for "one short
+# sentence" and a place name; no plan contract fixes a number, so this is the workshop's own bound,
+# about five times the longest fixture reason. A longer text is refused, never cut; raise it here if
+# real checks are refused for length.
+MAX_FINDING_TEXT_CHARS = 500
 
 # Task 7 contract: the findings an independent check owes, and the full 1-25 checklist.
 INDEPENDENT_FINDINGS = (1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 17, 18, 19, 20, 21, 22, 23)
@@ -42,6 +56,8 @@ FINDING_STATUSES = ("pass", "fail", "not-applicable")
 SENTENCE_ROW_KEYS = ("field", "sentence_index", "source_location", "status", "reason",
                      "limit_preserved")
 CHECKLIST_ROW_KEYS = ("number", "status", "reason")
+SENTENCE_TEXT_KEYS = ("source_location", "reason")  # the model's free text in a sentence row
+CHECKLIST_TEXT_KEYS = ("reason",)
 VERDICT_KEYS = frozenset({"sentence_findings", "checklist_findings"})
 
 # The flags that switch off every tool (MCP included) and session files. The same tuple is the
@@ -52,14 +68,18 @@ HARDENING_FLAGS = tuple(arg for arg in CLAUDE_HARDENING_ARGS if arg.startswith("
 PERMISSION_MODE = "plan"
 PASSED_VARIABLES = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE",
                     "CLAUDE_API_KEY_FILE", "CLAUDE_API_LEDGER", "CLAUDE_API_MONTHLY_USD")
+SUCCESS_SUBTYPE = "success"
 BUDGET_SUBTYPE = "error_max_budget_usd"
 UNREADABLE_SUBTYPE = "unreadable"  # the wrapper then reports its reserved cap, not a charge
+CLAUDE_CONFIG_NAME = "claude-config"  # Claude's own state directory, inside the staging root
 
 # Safe, fixed reasons: nothing the model or a tool printed is copied into an error.
-NO_CAP = "[check] cap must be a positive finite USD amount"
+NO_CAP = f"[check] cap must be a positive finite USD amount of at most {MAX_CAP_USD}"
 UNSUPPORTED_CLAUDE = "the installed Claude CLI cannot disable tools and session persistence"
 UNAVAILABLE = "check tool or private staging unavailable"
 MALFORMED_ROW = "a finding row has missing, extra or mistyped keys"
+TEXT_TOO_LONG = f"a finding reason or source location is longer than {MAX_FINDING_TEXT_CHARS} characters"
+NOT_SUCCESS = "check run did not report success"
 
 SIGNATURE_KEYS = ("reviewed_by", "reviewed_on")
 # <indent>reviewed_by: "<printable ASCII without quote or backslash>",<LF>
@@ -91,6 +111,13 @@ class VerdictInvalid(ValueError):
 
 class FindingsRefused(ValueError):
     """A final checklist is incomplete or holds a failing finding."""
+
+
+class CheckResultMismatch(FindingsRefused):
+    """A check result was made for another card (id, revision or digest); the message names which.
+
+    A `FindingsRefused`, so one handler covers every reason a final checklist cannot be made.
+    """
 
 
 @dataclass(frozen=True)
@@ -157,6 +184,7 @@ class Stage:
     brief: Path
     report_base: Path
     temporary: Path
+    claude_config: Path
 
     @property
     def report_json(self):
@@ -295,6 +323,14 @@ def model_identifier(value):
     return value
 
 
+def is_usable_cap(cap):
+    """A finite amount in (0, MAX_CAP_USD] that the wrapper's own `float()` also reads as above zero.
+
+    The last test refuses a tiny value such as 1e-400, which the wrapper would read as 0.0.
+    """
+    return cap.is_finite() and 0 < cap <= MAX_CAP_USD and float(cap) > 0
+
+
 def positive_cap(value):
     if isinstance(value, bool) or not isinstance(value, (str, int, float, Decimal)):
         raise CheckFailed(NO_CAP)
@@ -302,13 +338,13 @@ def positive_cap(value):
         cap = Decimal(str(value).strip())
     except InvalidOperation as error:
         raise CheckFailed(NO_CAP) from error
-    if not cap.is_finite() or cap <= 0:
+    if not is_usable_cap(cap):
         raise CheckFailed(NO_CAP)
     return cap
 
 
 def positive_seconds(value):
-    if type(value) not in (int, float) or not 0 < value < float("inf"):
+    if not is_positive_seconds(value):
         raise CheckFailed("[check] timeout_s must be a positive number of seconds")
     return value
 
@@ -358,19 +394,25 @@ def write_private(path, text):
 
 
 def stage_run(root, brief):
-    """Empty cwd, brief, report folder and temp folder as separate places under one root."""
-    cwd, inputs, reports, temporary = (root / name for name in ("run", "input", "report", "tmp"))
-    for directory in (cwd, inputs, reports, temporary):
+    """Empty cwd, brief, report, temp and Claude state folders as separate places under one root."""
+    cwd, inputs, reports, temporary, claude_config = (
+        root / name for name in ("run", "input", "report", "tmp", CLAUDE_CONFIG_NAME))
+    for directory in (cwd, inputs, reports, temporary, claude_config):
         directory.mkdir(mode=0o700)
     brief_path = inputs / "brief.md"
     write_private(brief_path, brief)
-    return Stage(cwd, brief_path, reports / "result", temporary)
+    return Stage(cwd, brief_path, reports / "result", temporary, claude_config)
 
 
 def child_env(settings, stage):
-    """Only named runtime and wrapper-setting variables; no model API key reaches any child."""
+    """Only named runtime and wrapper-setting variables; no model API key reaches any child.
+
+    Claude's state and transcripts go to a private directory in the volatile staging root, not
+    under HOME: the owner's own settings, hooks and CLAUDE.md do not apply to the check either.
+    """
     env = {name: os.environ[name] for name in PASSED_VARIABLES if name in os.environ}
     env["CLAUDE_BIN"] = settings.claude_path
+    env["CLAUDE_CONFIG_DIR"] = str(stage.claude_config)
     env.update(dict.fromkeys(("TMPDIR", "TMP", "TEMP"), str(stage.temporary)))
     return env
 
@@ -410,8 +452,38 @@ def read_report(path):
     return report if isinstance(report, dict) else None
 
 
+def kill_process_group(leader):
+    """SIGKILL the process group that `leader` (a Popen) heads, then reap the leader."""
+    with suppress(ProcessLookupError):  # no process of the group is left to kill
+        os.killpg(leader.pid, signal.SIGKILL)
+    leader.wait()
+
+
+def run_in_own_group(argv, *, timeout=None, capture_output=False, **options):
+    """`subprocess.run` for a child that leads its own process group, killed whole on any early exit.
+
+    The wrapper starts Claude as its own child. A plain timeout kill reaches only the wrapper, and
+    the Claude process could outlive the staging root; killing the group removes both. A timeout,
+    Ctrl-C or SIGTERM (which volatile_staging turns into SystemExit) kills the group, then the
+    exception goes on. `capture_output`, `timeout` and Popen options such as `cwd`, `env` and `text`
+    mean what they mean for `subprocess.run`.
+    """
+    pipes = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE} if capture_output else {}
+    with subprocess.Popen(argv, start_new_session=True, **pipes, **options) as leader:
+        try:
+            stdout, stderr = leader.communicate(timeout=timeout)
+        except BaseException:  # TimeoutExpired, KeyboardInterrupt or SystemExit: always re-raised
+            kill_process_group(leader)
+            raise
+        return subprocess.CompletedProcess(leader.args, leader.returncode, stdout, stderr)
+
+
 def launch(settings, name, brief, sensitive, run):
-    """Run the wrapper once under volatile staging; only the parsed report leaves the root."""
+    """Run the wrapper once under volatile staging; only the parsed report leaves the root.
+
+    `run` is `subprocess.run`-compatible; `run_in_own_group` is the production one, so the group
+    kill on a timeout happens inside the `with` block, before the staging root is removed.
+    """
     try:
         with volatile_staging() as root:
             stage = stage_run(root, brief)
@@ -454,7 +526,9 @@ def reported_cost(report):
     if isinstance(value, bool) or not isinstance(value, (int, Decimal)):
         return None
     cost = Decimal(value)
-    return cost if cost.is_finite() and cost >= 0 else None
+    if not cost.is_finite() or cost < 0:
+        return None
+    return cost.copy_abs()  # a negative zero passes `< 0`; dropping the sign keeps "-0" out of sidecars
 
 
 def receipt_of(outcome, sensitive):
@@ -476,6 +550,8 @@ def run_failure(outcome, receipt):
         return "report missing or malformed"
     if report.get("is_error") is not False:
         return "check run reported an error"
+    if report.get("subtype") != SUCCESS_SUBTYPE:
+        return NOT_SUCCESS
     if receipt.model is None:
         return "runtime model missing or ambiguous"
     return None
@@ -504,6 +580,12 @@ def require_keys(row, keys):
         raise VerdictInvalid(MALFORMED_ROW)
 
 
+def require_short_text(row, keys):
+    """Free text the model wrote reaches public sidecars: refuse a long one, never cut it."""
+    if any(len(row[key]) > MAX_FINDING_TEXT_CHARS for key in keys):
+        raise VerdictInvalid(TEXT_TOO_LONG)
+
+
 def sentence_row(row):
     require_keys(row, SENTENCE_ROW_KEYS)
     if (row["field"] not in SENTENCE_FIELDS or not is_int(row["sentence_index"])
@@ -511,6 +593,7 @@ def sentence_row(row):
             or row["status"] not in SENTENCE_STATUSES or not isinstance(row["reason"], str)
             or not isinstance(row["limit_preserved"], bool)):
         raise VerdictInvalid(MALFORMED_ROW)
+    require_short_text(row, SENTENCE_TEXT_KEYS)
     return {key: row[key] for key in SENTENCE_ROW_KEYS}
 
 
@@ -519,6 +602,7 @@ def checklist_row(row):
     if (not is_int(row["number"]) or row["status"] not in FINDING_STATUSES
             or not isinstance(row["reason"], str)):
         raise VerdictInvalid(MALFORMED_ROW)
+    require_short_text(row, CHECKLIST_TEXT_KEYS)
     return {key: row[key] for key in CHECKLIST_ROW_KEYS}
 
 
@@ -626,12 +710,14 @@ def build_result(card, bundle_digest, attempt, receipt, verdict, error, today):
                        verdict.sentence_findings, verdict.checklist_findings, receipt.cost, error)
 
 
-def check_card(card_path, bundle, config, attempt, run=subprocess.run, today=lookup_date):
+def check_card(card_path, bundle, config, attempt, run=run_in_own_group, today=lookup_date):
     """Check the exact unsigned card file bytes against `bundle` (a `SourceBundle`) once.
 
     `config` is config.toml's `[check]` table and `attempt` the check attempt, 1 or 2. A card or
     attempt that cannot be checked raises `CheckRequestError`; every other failure returns a
-    CheckResult that has not passed, with any recorded actual cost kept.
+    CheckResult that has not passed, with any recorded actual cost kept. `run` is a
+    `subprocess.run`-compatible callable (tests inject fakes); the default starts each child in
+    its own process group and kills the group on a timeout.
     """
     card = read_card_file(card_path)
     require_attempt(attempt)
@@ -652,12 +738,23 @@ def final_not_applicable(card):
     return PRIMER_FINAL_NOT_APPLICABLE if card.primer else frozenset()
 
 
+def require_check_of(card, check):
+    """The check result must be about this very card: same id, revision and unsigned digest."""
+    bound = (("card_id", card.card_id, check.card_id), ("rev", card.rev, check.rev),
+             ("card_digest", card.digest, check.card_digest))
+    differing = [name for name, wanted, found in bound if wanted != found]
+    if differing:
+        raise CheckResultMismatch("the check result is for another card: " + ", ".join(differing))
+
+
 def final_checklist(card, check, others):
     """Findings 1-25 for the approval sidecar: the passing independent findings plus `others`.
 
     `others` are the script and mechanical findings for the numbers the model does not judge
-    (5, 6, 14, 15, 16, 24, 25). Nothing is inferred: a missing, repeated or non-pass row refuses.
+    (5, 6, 14, 15, 16, 24, 25). Nothing is inferred: a result for another card (`CheckResultMismatch`),
+    or a missing, repeated or non-pass row, refuses.
     """
+    require_check_of(card, check)
     if not check.passed:
         raise FindingsRefused("the independent check did not pass")
     try:

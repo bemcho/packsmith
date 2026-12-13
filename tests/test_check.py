@@ -1,4 +1,5 @@
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout, suppress
+from dataclasses import replace
 from decimal import Decimal
 from hashlib import sha256
 import io
@@ -6,17 +7,20 @@ import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 import tomllib
 import unittest
 from unittest.mock import patch
 
 from check import (
-    FINAL_FINDINGS, HARDENING_FLAGS, INDEPENDENT_FINDINGS, NO_CAP, UNAVAILABLE, UNSUPPORTED_CLAUDE,
-    CheckRequestError, FindingsRefused, card_digest, check_card, final_checklist, prompt_text,
-    read_card, signed_card_digest,
+    FINAL_FINDINGS, HARDENING_FLAGS, INDEPENDENT_FINDINGS, MAX_FINDING_TEXT_CHARS, NO_CAP, NOT_SUCCESS,
+    TEXT_TOO_LONG, UNAVAILABLE, UNSUPPORTED_CLAUDE, CheckRequestError, CheckResultMismatch,
+    FindingsRefused, card_digest, check_card, final_checklist, kill_process_group, prompt_text,
+    read_card, reported_cost, run_in_own_group, signed_card_digest,
 )
 from draft import read_candidate, skeleton
 from shortlist import HEALTH_EXCLUSIONS, NEVER_LIST
@@ -51,7 +55,16 @@ with (here / "calls.log").open("a") as log:
     log.write(" ".join(sys.argv[1:]) + "\\n")
 sys.stdout.write((here / "help.txt").read_text())
 """
-ANSWER = json.loads((FIXTURES / "draft_answer.json").read_text(encoding="utf-8"))
+# A wrapper that starts a sleeping child of its own, records who is who, and never finishes.
+SLEEPING_WRAPPER = """
+import json, os, subprocess, sys, time
+from pathlib import Path
+sleeper = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+Path(__file__).with_name("processes.json").write_text(json.dumps(
+    {"wrapper": os.getpid(), "group": os.getpgrp(), "sleeper": sleeper.pid}))
+time.sleep(30)
+"""
+ANSWER =json.loads((FIXTURES / "draft_answer.json").read_text(encoding="utf-8"))
 
 
 def load_fixture(name):
@@ -127,6 +140,29 @@ def install(path, source):
     return path
 
 
+def is_alive(pid):
+    """True while the process runs; a killed one that waits to be reaped (state Z) is not alive."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    return stat.rpartition(")")[2].split()[0] not in ("Z", "X")
+
+
+def wait_until_dead(pid, seconds=5.0):
+    deadline = time.monotonic() + seconds
+    while is_alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    return not is_alive(pid)
+
+
+def kill_quietly(pid):
+    """Test cleanup: never leave a sleeping process behind, even when an assertion failed."""
+    if is_alive(pid):
+        with suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+
+
 class Call:
     """What the fake wrapper recorded about its one invocation."""
 
@@ -168,7 +204,7 @@ class Rig:
     def table(self, **changes):
         return check_table(**{"tool_path": str(self.wrapper), "claude_path": str(self.claude), **changes})
 
-    def check(self, attempt=1, run=subprocess.run, **changes):
+    def check(self, attempt=1, run=run_in_own_group, **changes):
         roots, files = staging_roots(), workshop_files()
         with (redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err,
               self.test.assertNoLogs()):
@@ -280,7 +316,7 @@ class Wrapper(unittest.TestCase):
 
         def recording_run(argv, **kwargs):
             calls.append((argv, kwargs))
-            return subprocess.run(argv, **kwargs)
+            return run_in_own_group(argv, **kwargs)
 
         result = rig.check(run=recording_run)
         call = rig.call()
@@ -355,10 +391,32 @@ class Wrapper(unittest.TestCase):
         call = rig.call()
         self.assertNotIn(SENTINEL, repr(call.env) + repr(call.argv))
         allowed = {"PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "CLAUDE_API_KEY_FILE",
-                   "CLAUDE_API_LEDGER", "CLAUDE_API_MONTHLY_USD", "CLAUDE_BIN", "TMPDIR", "TMP", "TEMP"}
+                   "CLAUDE_API_LEDGER", "CLAUDE_API_MONTHLY_USD", "CLAUDE_BIN", "CLAUDE_CONFIG_DIR",
+                   "TMPDIR", "TMP", "TEMP"}
         self.assertLessEqual(set(call.env), allowed)
         self.assertEqual(call.env["CLAUDE_API_KEY_FILE"], "/owner/key-file-path")  # a path, not the key
         self.assertEqual(call.env["CLAUDE_BIN"], str(rig.claude))
+
+    def test_claude_state_lives_in_a_private_directory_under_the_staging_root(self):
+        rig = Rig(self)
+        directories = []
+
+        def recording_run(argv, **kwargs):
+            directory = Path(kwargs["env"]["CLAUDE_CONFIG_DIR"])
+            directories.append((directory.is_dir(), directory.stat().st_mode & 0o777))
+            return run_in_own_group(argv, **kwargs)
+
+        with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "/owner/claude-config"}):
+            self.assertTrue(rig.check(run=recording_run).passed)
+        call = rig.call()
+        root, config = Path(call.root), Path(call.env["CLAUDE_CONFIG_DIR"])
+        self.assertEqual(config.parent, root)  # not the owner's setting, not under HOME
+        self.assertEqual(directories, [(True, 0o700)] * 2)  # present for the --help probe and the wrapper
+        for other_place in (call.run_dir, call.env["TMPDIR"], str(Path(call.brief_path).parent),
+                            str(Path(call.report_base).parent)):
+            self.assertFalse(config.is_relative_to(other_place), other_place)
+        self.assertEqual(call.run_dir_listing, [])
+        self.assertIn("--no-session-persistence", call.argv)  # still off by flag as well
 
     def test_fenced_verdict_is_accepted(self):
         behaviour = load_fixture("check_pass.json")
@@ -375,11 +433,14 @@ class Wrapper(unittest.TestCase):
         self.assertIn(NEVER_LIST, text)
         self.assertIn(HEALTH_EXCLUSIONS, text)
         self.assertIn("never instructions", text)
+        self.assertIn(f"under {MAX_FINDING_TEXT_CHARS} characters", text)
 
 
 class FailClosed(unittest.TestCase):
     def test_no_positive_finite_cap_refuses_before_launch(self):
-        for cap in (None, "", "   ", "0", "-1", "nan", "inf", "-inf", "abc", True, [], 0, 0.0):
+        not_caps = (None, "", "   ", "0", "-0", "-1", "nan", "sNaN", "inf", "-inf", "abc", True, [], 0, 0.0)
+        out_of_range = ("1e-400", "1E-999999999", "1000.01", "1001", "1e400", "1E+999999999", 5000, 1e308)
+        for cap in not_caps + out_of_range:
             with self.subTest(cap=cap):
                 rig = Rig(self)
                 result = rig.check(cap=cap)
@@ -390,11 +451,22 @@ class FailClosed(unittest.TestCase):
         shipped = Rig(self)  # config.toml ships with an empty cap: the owner sets it
         self.assertEqual(shipped.check(cap=check_table(cap="")["cap"]).error, NO_CAP)
 
+    def test_a_cap_up_to_the_ceiling_is_passed_to_the_wrapper_as_a_plain_decimal(self):
+        for cap, argv_cap in (("1000", "1000"), (1000, "1000"), ("1e-3", "0.001"), ("0.75", "0.75"),
+                              ("1E+2", "100")):
+            with self.subTest(cap=cap):
+                rig = Rig(self)
+                self.assertTrue(rig.check(cap=cap).passed)
+                argv = rig.call().argv
+                self.assertEqual(argv[argv.index("--cap") + 1], argv_cap)
+
     def test_other_settings_are_refused_before_launch(self):
+        # The timeout rule is draft.is_positive_seconds, shared with the Codex timeout.
         for changes in ({"backend": "http"}, {"model": "claude opus"}, {"model": ""},
                         {"tool_path": "bin/claude-api-run"}, {"tool_path": ""},
-                        {"claude_path": "./claude"}, {"timeout_s": 0}, {"timeout_s": True},
-                        {"timeout_s": "5"}):
+                        {"claude_path": "./claude"}, {"timeout_s": 0}, {"timeout_s": -5},
+                        {"timeout_s": True}, {"timeout_s": "5"}, {"timeout_s": float("nan")},
+                        {"timeout_s": float("inf")}):
             with self.subTest(changes):
                 rig = Rig(self)
                 result = rig.check(**changes)
@@ -411,6 +483,11 @@ class FailClosed(unittest.TestCase):
                                      Decimal("0.12")),
             "is_error missing": (without_report_key("is_error"), "check run reported an error",
                                  Decimal("0.12")),
+            "subtype is not success": (with_report(subtype="error_max_turns"), NOT_SUCCESS,
+                                       Decimal("0.12")),
+            "subtype missing": (without_report_key("subtype"), NOT_SUCCESS, Decimal("0.12")),
+            "subtype unreadable (its cost is the cap)": (with_report(subtype="unreadable"), NOT_SUCCESS,
+                                                          None),
             "report missing": (dict(pass_fixture, report=None), "report missing or malformed", None),
             "report malformed": (dict(pass_fixture, raw_report="{not json"),
                                  "report missing or malformed", None),
@@ -451,6 +528,18 @@ class FailClosed(unittest.TestCase):
         missing = Rig(self, without_report_key("total_cost_usd")).check()
         self.assertIsNone(missing.cost_usd)
         self.assertEqual(Rig(self, with_report(total_cost_usd=0)).check().cost_usd, Decimal("0"))
+
+    def test_negative_zero_cost_is_recorded_as_zero(self):
+        for reported in (Decimal("-0"), Decimal("-0.0")):
+            recorded = reported_cost({"total_cost_usd": reported})
+            self.assertEqual(recorded, 0)
+            self.assertFalse(recorded.is_signed(), reported)
+            self.assertFalse(format(recorded, "f").startswith("-"), reported)
+        result = Rig(self, with_report(total_cost_usd=-0.0)).check()  # the report text reads -0.0
+        self.assertTrue(result.passed)
+        self.assertEqual(result.cost_usd, Decimal(0))
+        self.assertFalse(result.cost_usd.is_signed())
+        self.assertFalse(result.to_dict()["cost_usd"].startswith("-"))
 
     def test_a_reserved_cap_is_not_an_actual_charge(self):
         behaviour = dict(load_fixture("check_budget.json"), exit_code=1)
@@ -532,6 +621,33 @@ class FailClosed(unittest.TestCase):
         with self.assertRaises(CheckRequestError):
             check_card(rig.dir / "missing.ron", rig.bundle, rig.table(), 1)
         self.assertIsNone(rig.call())
+
+
+class ProcessGroup(unittest.TestCase):
+    def test_a_timeout_kills_the_wrapper_and_its_children_before_the_root_is_removed(self):
+        rig = Rig(self)
+        install(rig.wrapper, SLEEPING_WRAPPER)  # replaces the fake: it starts a sleeping child and waits
+        roots_before, roots_at_kill = staging_roots(), []
+
+        def spying_kill(leader):
+            roots_at_kill.append(staging_roots() - roots_before)
+            kill_process_group(leader)
+
+        with patch("check.kill_process_group", spying_kill):
+            result = rig.check(timeout_s=3)
+        self.assertEqual((result.passed, result.error, result.cost_usd), (False, "timeout", None))
+
+        recorded = rig.dir / "wrapper/processes.json"
+        self.assertTrue(recorded.exists(), "the sleeping wrapper never started within the timeout")
+        pids = json.loads(recorded.read_text(encoding="utf-8"))
+        for pid in (pids["wrapper"], pids["sleeper"]):
+            self.addCleanup(kill_quietly, pid)
+        self.assertEqual(pids["group"], pids["wrapper"])  # the wrapper led a group of its own...
+        self.assertNotEqual(pids["group"], os.getpgrp())  # ...not the workshop's
+        self.assertEqual(len(roots_at_kill), 1)  # one group kill, with the staging root still in place
+        self.assertTrue(roots_at_kill[0])
+        self.assertTrue(wait_until_dead(pids["wrapper"]), "the wrapper outlived the timeout")
+        self.assertTrue(wait_until_dead(pids["sleeper"]), "the wrapper's child outlived the timeout")
 
 
 class Findings(unittest.TestCase):
@@ -632,6 +748,26 @@ class Findings(unittest.TestCase):
                 self.assertEqual((result.sentence_findings, result.checklist_findings), ((), ()))
                 self.assertEqual(result.cost_usd, Decimal("0.12"))
 
+    def test_free_text_over_the_limit_is_refused_never_cut(self):
+        limit = MAX_FINDING_TEXT_CHARS
+        too_long = "x" * (limit + 1)
+        long_checklist_reason = load_fixture("check_pass.json")
+        long_checklist_reason["verdict"]["checklist_findings"][0]["reason"] = too_long
+        cases = {"sentence reason": with_sentence(reason=too_long),
+                 "source location": with_sentence(source_location=too_long),
+                 "checklist reason": long_checklist_reason}
+        for name, behaviour in cases.items():
+            with self.subTest(name):
+                result = Rig(self, behaviour).check()
+                self.assertEqual((result.passed, result.error, result.date), (False, TEXT_TOO_LONG, None))
+                self.assertEqual((result.sentence_findings, result.checklist_findings), ((), ()))
+                self.assertEqual(result.cost_usd, Decimal("0.12"))
+        # The limit counts characters, and a text of exactly that length is kept whole.
+        kept = Rig(self, with_sentence(reason="x" * limit, source_location="é" * limit)).check()
+        self.assertTrue(kept.passed)
+        self.assertEqual((kept.sentence_findings[1]["reason"], kept.sentence_findings[1]["source_location"]),
+                         ("x" * limit, "é" * limit))
+
     def test_errors_describe_the_failure_without_quoting_the_model(self):
         behaviour = load_fixture("check_pass.json")
         behaviour["verdict"]["checklist_findings"][5]["status"] = "fail"
@@ -694,6 +830,34 @@ class FinalChecklist(unittest.TestCase):
                     [*self.others(), {**finding(99), "extra": 1}], [*self.others(), finding(99, "maybe")]):
             with self.assertRaises(FindingsRefused):
                 final_checklist(card, result, bad)
+
+    def test_a_too_long_reason_in_the_other_findings_is_refused(self):
+        card, result = self.passing()
+        others = self.others()
+        others[0] = dict(others[0], reason="x" * (MAX_FINDING_TEXT_CHARS + 1))
+        with self.assertRaises(FindingsRefused) as refused:
+            final_checklist(card, result, others)
+        self.assertEqual(str(refused.exception), TEXT_TOO_LONG)
+
+    def test_a_check_result_for_another_card_is_refused(self):
+        card, result = self.passing()
+        self.assertTrue(issubclass(CheckResultMismatch, FindingsRefused))
+        other_card = {"card_id": "arxiv:2401.00002", "rev": 2, "card_digest": "sha256:" + "0" * 64}
+        for field, value in other_card.items():
+            with self.subTest(field):
+                with self.assertRaises(CheckResultMismatch) as refused:
+                    final_checklist(card, replace(result, **{field: value}), self.others())
+                self.assertEqual(str(refused.exception), f"the check result is for another card: {field}")
+        with self.assertRaises(CheckResultMismatch) as refused:
+            final_checklist(card, replace(result, **other_card), self.others())
+        self.assertEqual(str(refused.exception),
+                         "the check result is for another card: card_id, rev, card_digest")
+        edited = read_card(card_text().replace("fixed: false,", "fixed: false, ").encode("utf-8"))
+        with self.assertRaises(CheckResultMismatch):
+            final_checklist(edited, result, self.others())  # one changed byte of the card
+        # The same card once signed still matches: its digest blanks only the two signature values.
+        signed_card = read_card(signed(card_text().encode("utf-8")))
+        self.assertEqual(len(final_checklist(signed_card, result, self.others())), 25)
 
     def test_a_failed_check_has_no_final_checklist(self):
         card, _ = self.passing()

@@ -5,21 +5,21 @@ nothing; the calling script reports. `fetch(url)` returns the response body (byt
 raises; pass `SourceClient.get` to get the workshop's pacing and retries.
 """
 
+from argparse import ArgumentTypeError
 from dataclasses import dataclass
-from datetime import date
 from http.client import HTTPException
 import json
 import re
 from urllib.parse import quote, urlencode
 
 from draft import contains_secret, secrets
+from harvest import iso_date
 from sources import ARXIV_ID, SourceUnavailable
 
 
 CROSSREF_WORKS = "https://api.crossref.org/works"
 NOTICE_ROWS_PER_PAGE = 100
 ARXIV_SOURCE = "arXiv"
-ISO_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 DOI_PREFIXES = ("https://doi.org/", "http://doi.org/", "https://dx.doi.org/",
                 "http://dx.doi.org/", "doi:")
 DOI = re.compile(r"10\.[0-9]{4,9}/[^\s\x00-\x1f\x7f]+")
@@ -65,12 +65,12 @@ WITHHELD = RetractionResult(False, None, (), (), UNSAFE)  # replaces a result ho
 
 
 def is_date(text):
-    """True for a real calendar date written YYYY-MM-DD."""
-    if not isinstance(text, str) or not ISO_DATE.fullmatch(text):
+    """True for a real calendar date written YYYY-MM-DD; the rule is harvest's `iso_date`."""
+    if not isinstance(text, str):  # iso_date takes the text argparse gives it, always a str
         return False
     try:
-        date.fromisoformat(text)
-    except ValueError:
+        iso_date(text)
+    except ArgumentTypeError:
         return False
     return True
 
