@@ -35,7 +35,7 @@ PROBE_TIMEOUT_S = 30
 MAX_REPORT_BYTES = 8 * 1024 * 1024
 MAX_FINDING_ROWS = 200
 MAX_REPORTED_PROBLEMS = 5
-# A sanity ceiling on `cap`, set by the r037 fix round: far above one check's real cost, so it
+# A sanity ceiling on `cap`: far above one check's real cost, so it
 # catches a slipped decimal point (a cap of 5000), not a budget. The wrapper's monthly ledger
 # remains the budget.
 MAX_CAP_USD = Decimal(1000)

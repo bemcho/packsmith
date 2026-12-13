@@ -64,7 +64,7 @@ Path(__file__).with_name("processes.json").write_text(json.dumps(
     {"wrapper": os.getpid(), "group": os.getpgrp(), "sleeper": sleeper.pid}))
 time.sleep(30)
 """
-ANSWER =json.loads((FIXTURES / "draft_answer.json").read_text(encoding="utf-8"))
+ANSWER = json.loads((FIXTURES / "draft_answer.json").read_text(encoding="utf-8"))
 
 
 def load_fixture(name):
