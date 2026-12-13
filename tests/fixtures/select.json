@@ -1,0 +1,9 @@
+{
+  "marks": [
+    {"id": "by-a", "suitable": true, "reason": "One measured track; school science explains it."},
+    {"id": "by-b", "suitable": false, "reason": "Forecast skill needs statistics beyond tier 2."},
+    {"id": "cc0-pre", "suitable": true, "reason": "Rising warm air is a school-science idea."},
+    {"id": "bound", "suitable": true, "reason": "Cell growth over warm water fits one idea."}
+  ],
+  "picks": ["by-a", "cc0-pre"]
+}

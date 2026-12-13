@@ -1,0 +1,5 @@
+ListSets 2026-12-13
+$ curl -s -A "packsmith-harvest/0.1" 'https://oaipmh.arxiv.org/oai?verb=ListSets' | grep -o '<setSpec>[^<]*</setSpec>' | grep -E 'astro-ph:EP|ao-ph'
+<setSpec>physics:astro-ph:EP</setSpec>
+<setSpec>physics:physics:ao-ph</setSpec>
+Both M15-D16 sets are served; config.toml `sets` is unchanged.
