@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">
+  <responseDate>2026-12-20T10:00:03Z</responseDate>
+  <request verb="GetRecord" identifier="oai:arXiv.org:2401.00001" metadataPrefix="arXiv">https://oaipmh.arxiv.org/oai</request>
+  <GetRecord>
+    <record>
+      <header>
+        <identifier>oai:arXiv.org:2401.00001</identifier>
+        <datestamp>2024-02-01</datestamp>
+        <setSpec>physics:astro-ph</setSpec>
+      </header>
+      <metadata>
+        <arXiv xmlns="http://arxiv.org/OAI/arXiv/">
+          <id>2401.00001</id>
+          <created>2024-01-03</created>
+          <updated>2024-02-01</updated>
+          <authors><author><keyname>Example</keyname><forenames>Ada</forenames></author><author><keyname>Sample</keyname><forenames>Ben</forenames></author><author><keyname>Test</keyname><forenames>Cy</forenames></author><author><keyname>Four</keyname><forenames>Dee</forenames></author></authors>
+          <title>A storm title</title>
+          <categories>astro-ph.EP</categories>
+          <license>http://creativecommons.org/licenses/by/4.0/</license>
+          <abstract>Winds changed before the storm moved. Repeated images showed the change before the storm turned.</abstract>
+        </arXiv>
+      </metadata>
+    </record>
+  </GetRecord>
+</OAI-PMH>

@@ -15,12 +15,15 @@ from unittest.mock import Mock, patch
 
 from draft import (
     attribution, byline, contains_secret, draft_main, fact_keys, is_tmpfs, notes, parse_answer,
-    prompt, read_candidate, ron_str, secrets, send, skeleton, volatile_staging,
+    prompt, read_candidate, ron_str, run_attempt, secrets, send, skeleton, volatile_staging,
 )
+from harvest import write_tsv
+from sources import load_bundle, source_bundle
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests/fixtures"
 CANDIDATES = FIXTURES / "candidate.tsv"
+BY = "http://creativecommons.org/licenses/by/4.0/"
 KEY_NAME = "PACKSMITH_TEST_KEY"
 LOWERCASE_KEY = "sk-" + "abcdefghij-klmnopqrst-uvwxyzabcd"
 SENTINEL_KEY = "sentinel-draft-key/test+42"
@@ -52,12 +55,31 @@ def fake_codex(answer=ANSWER, exit_code=0, stdout=None, stderr=""):
     return run
 
 
-def cli(root, runner, cfg=None, candidates=CANDIDATES):
-    argv = ["--candidates", str(candidates), "--root", str(root), CARD]
+def cli(root, runner, cfg=None, candidates=CANDIDATES, ids=(CARD,)):
+    argv = ["--candidates", str(candidates), "--root", str(root), *ids]
     with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
         with patch("draft.subprocess.run", runner):
             status = draft_main(argv, config() if cfg is None else cfg)
     return status, out.getvalue(), err.getvalue()
+
+
+def draft_again(root, runner):
+    """A later attempt called explicitly, as Task 13's rewrite does; the CLI skips attempted ids."""
+    with patch("draft.subprocess.run", runner):
+        return run_attempt(CARD, CANDIDATES, Path(root), Path(root) / "drafts", config(), DAY)
+
+
+def write_candidates(path, *changes):
+    write_tsv([dict(cand(), **change) for change in changes], path)
+
+
+def snapshot(root):
+    return {str(path.relative_to(root)): path.read_bytes()
+            for path in Path(root).rglob("*") if path.is_file()}
+
+
+def attempt_data(root, number=1):
+    return json.loads((Path(root) / "drafts" / f"{STEM}.{number}.attempt.json").read_text())
 
 
 def card_path(root):
@@ -475,7 +497,7 @@ class DraftTests(unittest.TestCase):
         with TemporaryDirectory() as root:
             cli(root, fake_codex())
             first = card_path(root).read_bytes()
-            cli(root, fake_codex(ANSWER.replace("Turning Winds", "Turning Storms")))
+            draft_again(root, fake_codex(ANSWER.replace("Turning Winds", "Turning Storms")))
             files = Path(root) / "drafts"
             self.assertTrue((files / (STEM + ".1.txt")).exists())
             self.assertTrue((files / (STEM + ".2.txt")).exists())
@@ -488,11 +510,68 @@ class DraftTests(unittest.TestCase):
     def test_no_answer_still_reserves_an_attempt(self):
         with TemporaryDirectory() as root:
             cli(root, fake_codex(""))
-            cli(root, fake_codex())
+            draft_again(root, fake_codex())
             files = Path(root) / "drafts"
             self.assertTrue((files / (STEM + ".2.txt")).exists())
             self.assertIn("## draft 1 ", notes_path(root).read_text())
             self.assertIn("## draft 2 ", notes_path(root).read_text())
+
+    def test_the_cli_skips_ids_with_a_recorded_first_attempt(self):
+        for name, first in (("drafted card", fake_codex()), ("no answer", fake_codex(""))):
+            with self.subTest(first=name), TemporaryDirectory() as root:
+                cli(root, first)
+                before = snapshot(root)
+                run = Mock(side_effect=fake_codex())
+                status, out, err = cli(root, run)
+                run.assert_not_called()
+                self.assertEqual((status, out.strip()), (0, "drafted 0 of 0 candidates; 0 failed"))
+                self.assertIn(f"{CARD}: first attempt already recorded; skipped", err)
+                self.assertEqual(snapshot(root), before)
+
+    def test_new_ids_each_get_exactly_attempt_one(self):
+        ids = ("arxiv:2401.00001", "arxiv:2401.00002", "arxiv:2401.00003")
+        with TemporaryDirectory() as root:
+            table = Path(root) / "candidates.tsv"
+            write_candidates(table, *({"id": card_id, "source_id": card_id[6:]} for card_id in ids))
+            status, out, _ = cli(root, fake_codex(), candidates=table, ids=ids)
+            self.assertEqual((status, out.strip()), (0, "drafted 3 of 3 candidates; 0 failed"))
+            for card_id in ids:
+                stem = card_id.replace(":", "_")
+                self.assertTrue((Path(root) / "drafts" / f"{stem}.1.attempt.json").exists())
+                self.assertFalse((Path(root) / "drafts" / f"{stem}.2.attempt.json").exists())
+
+    def test_the_canonical_bundle_is_saved_with_its_digest_in_the_attempt(self):
+        for name, runner in (("drafted", fake_codex()), ("no answer", fake_codex(""))):
+            with self.subTest(attempt=name), TemporaryDirectory() as root:
+                cli(root, runner)
+                digest = attempt_data(root)["bundle_digest"]
+                bundles = Path(root) / "source-bundles"
+                expected = source_bundle(cand(), config(), Path(root) / "papers")
+                self.assertEqual(digest, expected.digest)
+                self.assertEqual((bundles / f"{digest}.json").read_text(), expected.canonical_json())
+                self.assertEqual(load_bundle(bundles, digest), expected)
+
+    def test_a_bundle_holding_a_secret_shape_is_neither_saved_nor_sent(self):
+        secret = "sk-" + "A1b2" * 6
+        with TemporaryDirectory() as root:
+            table = Path(root) / "candidates.tsv"
+            write_candidates(table, {"licence": BY, "licensed_version": "2401.00001v2"})
+            papers = Path(root) / "papers"
+            papers.mkdir()
+            (papers / "2401.00001v2.txt").write_text(f"Winds moved. A key {secret} was left in the text.")
+            run = Mock(side_effect=fake_codex())
+            status, _, _ = cli(root, run, candidates=table)
+            run.assert_not_called()
+            self.assertEqual(status, 1)
+            self.assertFalse((Path(root) / "source-bundles").exists())
+            data = attempt_data(root)
+            self.assertEqual((data["bundle_digest"], data["draft_runs"]), (None, 0))
+            self.assertEqual(data["error"], "discarded: source bundle contains a secret")
+            self.assertTrue(notes_path(root).read_text().startswith("state: shortlisted"))
+            for kept in ("drafts", "cards-src"):
+                for path in (Path(root) / kept).rglob("*"):
+                    if path.is_file():
+                        self.assertNotIn(secret, path.read_text())
 
     def test_source_failure_records_no_call(self):
         with TemporaryDirectory() as root:
@@ -505,6 +584,7 @@ class DraftTests(unittest.TestCase):
             data = json.loads((Path(root) / "drafts" / (STEM + ".1.attempt.json")).read_text())
             self.assertEqual(data["draft_runs"], 0)
             self.assertIsNone(data["bundle_digest"])
+            self.assertFalse((Path(root) / "source-bundles").exists())
             self.assertTrue(notes_path(root).read_text().startswith("state: shortlisted"))
 
     def test_byline_forms_and_attribution(self):

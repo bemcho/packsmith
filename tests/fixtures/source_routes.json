@@ -1,0 +1,9 @@
+{
+  "html_url": "https://arxiv.org/html/{version}",
+  "tex_url": "https://arxiv.org/e-print/{version}",
+  "routes": [
+    {"name": "html", "replies": ["article.html"], "mode": "full-text", "requests": ["html_url"]},
+    {"name": "tex", "replies": ["NOT_FOUND", "article.tar.gz"], "mode": "full-text", "requests": ["html_url", "tex_url"]},
+    {"name": "abstract", "replies": ["NOT_FOUND", "NOT_FOUND"], "mode": "abstract-bound", "requests": ["html_url", "tex_url"]}
+  ]
+}
