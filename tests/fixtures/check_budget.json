@@ -1,0 +1,18 @@
+{
+  "exit_code": 1,
+  "stdout": "check-arxiv_2401.00001-1 FAILED error_max_budget_usd: $0.75 of the $0.75 cap, $0.75 of $200 this month, run 0123abcd, session fake-session\n",
+  "stderr": "",
+  "report": {
+    "type": "result",
+    "subtype": "error_max_budget_usd",
+    "is_error": true,
+    "duration_ms": 41000,
+    "num_turns": 1,
+    "total_cost_usd": 0.75,
+    "session_id": "fake-session",
+    "result": "",
+    "modelUsage": {
+      "fake-opus-v1": {"inputTokens": 5200, "outputTokens": 9100, "costUSD": 0.75}
+    }
+  }
+}

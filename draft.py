@@ -269,6 +269,11 @@ def http_open(request, timeout):
     return build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=timeout)
 
 
+def is_positive_seconds(value):
+    """True for a finite number above zero; a bool, a string or NaN is not a timeout."""
+    return type(value) in (int, float) and 0 < value < float("inf")
+
+
 def backend_error(config, sensitive):
     backend = config.get("backend", "codex")
     if backend == "codex":
@@ -277,8 +282,7 @@ def backend_error(config, sensitive):
                 or config.get("codex_effort", "high") not in
                 ("minimal", "low", "medium", "high", "xhigh")):
             return "invalid Codex model or reasoning effort"
-        timeout = config.get("codex_timeout_s", 600)
-        if type(timeout) not in (int, float) or not 0 < timeout < float("inf"):
+        if not is_positive_seconds(config.get("codex_timeout_s", 600)):
             return "invalid Codex timeout"
         return None
     if backend != "http":

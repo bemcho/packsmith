@@ -1,0 +1,55 @@
+{
+  "doi": "10.1234/planet.1",
+  "candidates": {
+    "arxiv_with_doi": {"id": "arxiv:2401.00001", "source": "arXiv", "source_id": "2401.00001", "doi": "10.1234/planet.1", "withdrawn": "no"},
+    "arxiv_no_doi": {"id": "arxiv:2401.00001", "source": "arXiv", "source_id": "2401.00001", "doi": "", "withdrawn": "no"},
+    "arxiv_withdrawn_no_doi": {"id": "arxiv:2401.00001", "source": "arXiv", "source_id": "2401.00001", "doi": "", "withdrawn": "yes"},
+    "arxiv_withdrawn_with_doi": {"id": "arxiv:2401.00001", "source": "arXiv", "source_id": "2401.00001", "doi": "10.1234/planet.1", "withdrawn": "yes"},
+    "arxiv_flag_unreadable": {"id": "arxiv:2401.00001", "source": "arXiv", "source_id": "2401.00001", "doi": "", "withdrawn": ""},
+    "arxiv_bad_doi": {"id": "arxiv:2401.00001", "source": "arXiv", "source_id": "2401.00001", "doi": "not a doi", "withdrawn": "no"},
+    "primer_with_doi": {"id": "primer:Qdigest1", "source": "Wikidata", "source_id": "Qdigest1", "doi": "10.1234/planet.1"},
+    "primer_no_record": {"id": "primer:Qdigest1", "source": "Wikidata", "source_id": "Qdigest1", "doi": ""}
+  },
+  "shapes": {
+    "work": {
+      "status": "ok",
+      "message-type": "work",
+      "message-version": "1.0.0",
+      "message": {"DOI": "10.1234/planet.1", "type": "journal-article", "title": ["A storm title"]}
+    },
+    "update_entry": {
+      "type": "retraction",
+      "label": "Retraction",
+      "source": "retraction-watch",
+      "updated": {"date-parts": [[2025, 3, 2]]}
+    },
+    "updates": {
+      "status": "ok",
+      "message-type": "work-list",
+      "message-version": "1.0.0",
+      "message": {"total-results": 0, "items-per-page": 100, "items": []}
+    }
+  },
+  "cases": {
+    "clean": {"forward": [], "reverse": []},
+    "clean_empty_list": {"forward": [], "reverse": [], "forward_lists_updated_by": true},
+    "correction": {"forward": ["correction"], "reverse": ["correction"]},
+    "concern": {"forward": ["expression_of_concern"], "reverse": ["expression_of_concern"]},
+    "retraction": {"forward": ["retraction"], "reverse": ["retraction"]},
+    "withdrawal": {"forward": ["withdrawal"], "reverse": ["withdrawal"]},
+    "styled_alike": {"forward": ["Expression of Concern"], "reverse": ["expression-of-concern"]},
+    "other_notice": {"forward": ["addendum"], "reverse": ["addendum"]},
+    "disagree_missing": {"forward": ["retraction"], "reverse": []},
+    "disagree_extra": {"forward": [], "reverse": ["correction"]},
+    "disagree_type": {"forward": ["correction"], "reverse": ["retraction"]},
+    "fetch_failed": {"forward": [], "reverse": {"fault": "transport"}},
+    "forward_failed": {"forward": {"fault": "transport"}, "reverse": []},
+    "both_failed": {"forward": {"fault": "transport"}, "reverse": {"fault": "transport"}},
+    "not_json": {"forward": {"fault": "not_json"}, "reverse": []},
+    "status_failed": {"forward": [], "reverse": {"fault": "status"}},
+    "wrong_work": {"forward": {"fault": "other_doi"}, "reverse": []},
+    "incomplete": {"forward": [], "reverse": {"fault": "incomplete"}},
+    "unrelated_item": {"forward": [], "reverse": {"fault": "unrelated_item"}},
+    "bad_notice_type": {"forward": {"fault": "bad_type"}, "reverse": []}
+  }
+}
