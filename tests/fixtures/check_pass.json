@@ -1,0 +1,52 @@
+{
+  "exit_code": 0,
+  "stdout": "check-arxiv_2401.00001-1 ok: $0.12 of the $0.75 cap, $0.12 of $200 this month, run 0123abcd, session fake-session\n",
+  "stderr": "",
+  "report": {
+    "type": "result",
+    "subtype": "success",
+    "is_error": false,
+    "duration_ms": 9100,
+    "num_turns": 1,
+    "total_cost_usd": 0.12,
+    "session_id": "fake-session",
+    "modelUsage": {
+      "fake-opus-v1": {"inputTokens": 5200, "outputTokens": 910, "costUSD": 0.12}
+    }
+  },
+  "verdict": {
+    "sentence_findings": [
+      {"field": "known", "sentence_index": 1, "source_location": "Abstract, sentence 1",
+       "status": "partly", "reason": "The abstract shows storms moving; the unknown turn time is the card's framing.",
+       "limit_preserved": true},
+      {"field": "found", "sentence_index": 1, "source_location": "Abstract, sentence 1",
+       "status": "supported", "reason": "The abstract says winds changed before the storm moved.",
+       "limit_preserved": true},
+      {"field": "found", "sentence_index": 2, "source_location": "Abstract, sentence 2",
+       "status": "supported", "reason": "Repeated images showed the change.", "limit_preserved": true},
+      {"field": "matters", "sentence_index": 1, "source_location": "Abstract, sentence 2",
+       "status": "partly", "reason": "The card says 'may', which keeps the limit; the clue itself is the card's reading.",
+       "limit_preserved": true}
+    ],
+    "checklist_findings": [
+      {"number": 1, "status": "pass", "reason": "The finding is explained within what the abstract says."},
+      {"number": 2, "status": "pass", "reason": "A storm-wind study: not on the never list and no health content."},
+      {"number": 3, "status": "pass", "reason": "The bundle shows no notice of correction or withdrawal."},
+      {"number": 4, "status": "pass", "reason": "Title and first three authors match the bundle facts."},
+      {"number": 7, "status": "pass", "reason": "Each sentence points into the abstract."},
+      {"number": 8, "status": "pass", "reason": "'May' and 'before' keep the abstract's limits."},
+      {"number": 9, "status": "pass", "reason": "The card states no figures."},
+      {"number": 10, "status": "pass", "reason": "No earlier work is credited to the authors."},
+      {"number": 11, "status": "pass", "reason": "No unexplained term remains."},
+      {"number": 12, "status": "pass", "reason": "Short sentences, one idea each."},
+      {"number": 13, "status": "pass", "reason": "The wording differs from the abstract's order and phrasing."},
+      {"number": 17, "status": "pass", "reason": "Weather fits storm motion; climate fits the wind patterns."},
+      {"number": 18, "status": "pass", "reason": "School science alone explains it: tier 2."},
+      {"number": 19, "status": "pass", "reason": "The bridge is about Hearthkeel's watchers and names no author."},
+      {"number": 20, "status": "pass", "reason": "Each gains line agrees with its figures."},
+      {"number": 21, "status": "pass", "reason": "The real half holds only the paper's facts."},
+      {"number": 22, "status": "pass", "reason": "PLA suits a storm study and no tie-rule applies."},
+      {"number": 23, "status": "pass", "reason": "Each first_use follows from the wind finding by way of the bridge."}
+    ]
+  }
+}

@@ -69,7 +69,36 @@ This lets prose such as `risk-informed-decision-making-in-2026` through. It can 
 python3 -m unittest discover -s tests -v
 ```
 
-The tests use fake wrapper and transport responses. The live retraction lookups and capped independent model calls run during curation.
+The tests use fake wrapper and transport responses. The live retraction lookups and capped independent model calls run during curation (Task 13).
+
+`check.py` and `retraction.py` are imported helpers; only their calling script prints a summary.
+
+**Game checkout for the shared digest test.** `tests/test_check.py` reads `crates/af_packsmith/tests/fixtures/approval_digest.json` from the game checkout named by `PACKSMITH_GAME`, so the Python and Rust digests cannot drift. Unset, it defaults to the sibling checkout `../aetherfall` of the workshop root. A missing file fails the test with a message naming the path and the variable. Point it at the checkout that holds the fixture:
+
+```sh
+PACKSMITH_GAME=/path/to/aetherfall python3 -m unittest discover -s tests -v
+```
+
+The tests write small fake executables (`claude-api-run` from `tests/fixtures/fake_wrapper.py`, and a `claude` that prints option lines) into a temporary directory and run them, so the system temporary directory must allow execution. They need no key, model or network.
+
+**`check.py`.** `card_digest(data)` and `signed_card_digest(data)` follow the byte rules of `card_digest` and `signed_card_digest` in the game's `build.rs`. `check_card(card_path, bundle, config, attempt, run=subprocess.run, today=sources.lookup_date)` checks the exact unsigned card file bytes (its clean look-up date already filled, so `retraction_checked_on` must be a real date) once against `bundle` (a `SourceBundle`) and returns the Task 7 `CheckResult`. `config` is the `[check]` table and `attempt` is 1 or 2. `CheckResult.to_dict()` gives the JSON object for the approval sidecar. A card or attempt that cannot be checked raises `CheckRequestError`; every other failure (no cap, unsupported CLI, staging, timeout, nonzero exit, `is_error`, a missing or ambiguous runtime model, a malformed or incomplete verdict) returns a result that has not passed. `final_checklist(card, check_result, others)` returns findings 1 to 25 for the sidecar, from the passing independent findings plus the script and mechanical findings for 5, 6, 14, 15, 16, 24 and 25, and refuses any missing, repeated or non-pass row; the Primer N/A sets are 19, 20 and 23 for the independent check and 15, 19, 20 and 23 for the final list.
+
+`[check]` in `config.toml`: `backend = "claude-api-run"`, `model` (the requested model), `cap` (a positive finite USD amount; empty or absent refuses before launch), `tool_path` and `claude_path` (a command name or an absolute path), and `timeout_s`. The wrapper is run as
+
+```sh
+claude-api-run run --name check-<id>-<n> --brief F --cap <cap> --model claude-opus-5-5 --cwd <empty dir> \
+    --permission-mode plan --report R -- --tools "" --strict-mcp-config --mcp-config '{"mcpServers":{}}' --no-session-persistence
+```
+
+with the brief `F`, the report `R.json` and `R.md`, the empty working directory and the temporary directory in separate places under the one private tmpfs root of `draft.volatile_staging()`. Before each launch the workshop runs `claude --help` (the binary named by `claude_path`, which it also passes to the wrapper as `CLAUDE_BIN`) and refuses to launch unless the output lists `--tools`, `--strict-mcp-config`, `--mcp-config` and `--no-session-persistence`. The flags themselves come from the plan; confirm them against the installed CLI before live use.
+
+Key safety: the wrapper alone loads its key file and passes the key to its Claude child. The workshop never reads that key. The children get only `PATH`, `HOME`, `USER`, `LOGNAME`, the locale variables, the wrapper's own `CLAUDE_API_KEY_FILE`, `CLAUDE_API_LEDGER` and `CLAUDE_API_MONTHLY_USD` settings, `CLAUDE_BIN` and a `TMPDIR` under the staging root. No text goes in argv. The report, the model's answer and the wrapper's stdout and stderr stay in memory or under the staging root, which is removed on success, failure and timeout. The shared `draft.contains_secret` and `draft.unsafe_response` scans reject any answer or diagnostic with a known or credential-shaped secret, including escaped and URL-encoded forms, before anything is kept. A result carries only values built from numbers and fixed words, the runtime model name and the validated findings. `check_card` writes no file outside the staging root. The open gaps of issues 12 to 14 in `todo-issues.md` apply to this scan too.
+
+The result's `model` is the one entry of the report's `modelUsage`, never the launcher's requested alias; no entry or several entries fail closed. The charge is the report's `total_cost_usd` when it is a non-negative number; a missing or invalid value is unknown (`None`, not zero) and does not by itself fail a check whose findings stand, and the cap the wrapper reserves when it cannot read the child's output is never taken for a charge. The wrapper's monthly ledger stays the wrapper's job. A timeout kills the wrapper process but not necessarily the Claude process under it; the cap bounds what that can cost.
+
+Sentence coverage: the model numbers the sentences of `known`, `found` and `matters` itself. Python requires each field to be numbered 1 to n once each, and each row to be `supported`, or `partly` with the limits kept. It does not count sentences: the only counter is the game's `af_cards::text::sentences` (one sentence rule), so `packsmith build` is what refuses a sidecar that omits a trailing sentence.
+
+**`retraction.py`.** `retraction(candidate, fetch, today)` returns the Task 7 `RetractionResult` (`.to_dict()` for the sidecar). `fetch(url)` returns the body or raises; passing `SourceClient.get` gives the harvest's pacing and retries. For an arXiv record it reads the harvested `withdrawn` flag; with a DOI it asks Crossref twice (`works/<doi>` for `updated-by`, and `works?filter=updates:<doi>` for the reverse view) and requires the two to agree after normalizing each notice to `<type>:<doi>`. Any notice (correction, expression of concern, retraction, withdrawal or any other type), a disagreement, a failed or malformed reply or an incomplete notice list is not clean. Both Crossref views are always requested. `date` is set only for a clean, evidenced look-up, and `today` must be a real `YYYY-MM-DD` date. A record with neither an arXiv source nor a DOI (for example a Primer whose source has no DOI) has nothing to look up and is not clean; that case is for the owner to settle in Task 14. A DOI that Crossref does not hold (another registration agency) gives a failed look-up, not an arXiv-only pass.
 
 ### 13. Curate the six tier-2 cards
 

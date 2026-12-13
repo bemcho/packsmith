@@ -26,3 +26,5 @@ backend = "claude-api-run"
 model = "claude-opus-5-5"
 cap = "" # M15-D19: the owner sets a positive USD hard cap per run
 tool_path = "claude-api-run"
+claude_path = "claude"  # the CLI the wrapper starts (CLAUDE_BIN); `claude --help` must list the tool and session flags
+timeout_s = 900         # wall-clock limit per check run
