@@ -4,15 +4,26 @@ Packsmith is the Python 3.11+ content workshop for Aetherfall’s real-science c
 
 ## Before live workshop runs
 
-The owner supplies a team contact in `[harvest].contact`, a positive USD cap per run in `[check].cap`, and the saved Codex login used by the default GPT-6.2 Sol drafter. Record the Codex account’s no-training setting or the H42 accepted risk limited to CC0 abstracts and CC BY/CC0 full text. Other model-bound material waits for data-use confirmation. The owner resolved the seven V3 9.5 questions.
+Copy the template into a private profile outside the checkout. Supply the team address in `[harvest].contact`. Set `[draft].openai_data_use = "licensed-material"` only after owner consent. This records permission to send eligible research to OpenAI. It does not change account training settings or relax the source licence rules. Use the saved Codex login for drafting and a separate OpenAI reviewer. Follow the Aetherfall owner override for any paid fallback through Dark Factory after a confirmed capacity, quota or rate-limit failure.
 
-The independent checker uses Claude Opus through `claude-api-run` from agentic-tooling commit `671887f` or a descendant retaining the decoded-result scrubbing fix. The wrapper supplies its key only to its child. Check the actual runtime model receipts, the wrapper’s sanitization and the private tmpfs staging boundary (`/dev/shm`; tmpfs may swap to disk under memory pressure, so assume encrypted swap or accept that residual risk; SIGTERM and normal exit remove the staging root, SIGKILL or a power loss leave a `packsmith-*` directory until reboot) with synthetic keys before live use. Verify the installed CLI's tool-disabling and session flags with `claude --help` and the wrapper’s `--` passthrough. Use a fake or synthetic-key check to confirm that all tools, including MCP, are disabled. Inspect the Claude transcript store (the check points `CLAUDE_CONFIG_DIR` at a directory in the staging root, so confirm the installed CLI honours it and that nothing appears under `~/.claude/projects/`), wrapper reports and Codex session output to verify session data is disabled or confined to the volatile root. The live checks require those prerequisites.
+Set `[check].cap` to the per-attempt limit, `budget_usd` to the total and `ledger` to one absolute path in a private local state directory shared by all workshop checkouts. Run the offline preflight with `--init-ledger` once for a new budget, then omit that flag. Preflight checks login status, volatile staging, wrapper availability and installed CLI flags without calling a model.
+
+```sh
+profile="$HOME/.config/packsmith/config.toml"
+python3 preflight.py --config "$profile"
+```
+
+Pass the same profile to each script and its `[check]` table to `check_card`. Packsmith reserves the smaller of the remaining budget and the attempt cap before each wrapper call. A reported charge replaces that reservation even if the check fails. Missing receipts and interrupted calls hold the full amount. Preserve the ledger and ask the owner before spending more when exhausted. The ledger covers Packsmith wrapper calls only. Account for separately launched Dark Factory jobs against the same allowance before starting them.
+
+The standalone paid checker uses the configured model through `claude-api-run`. Use a wrapper with decoded-result and encoded-key scrubbing. This helper does not schedule Dark Factory reviews. The wrapper supplies its key only to its child. Check the actual runtime model receipts, the wrapper’s sanitization and the private tmpfs staging boundary (`/dev/shm`; tmpfs may swap to disk under memory pressure, so assume encrypted swap or accept that residual risk; SIGTERM and normal exit remove the staging root, SIGKILL or a power loss leave a `packsmith-*` directory until reboot) with synthetic keys before live use. Verify the installed CLI's tool-disabling and session flags with `claude --help` and the wrapper’s `--` passthrough. Use a fake or synthetic-key check to confirm that all tools, including MCP, are disabled. Inspect the Claude transcript store (the check points `CLAUDE_CONFIG_DIR` at a directory in the staging root, so confirm the installed CLI honours it and that nothing appears under `~/.claude/projects/`), wrapper reports and Codex session output to verify session data is disabled or confined to the volatile root. The live checks require those prerequisites.
 
 Keep papers, source bundles, secrets and caches local. The offline gate uses fakes and fixtures and needs no credentials:
 
 ```sh
-python3 -m unittest discover -s tests -v
+PACKSMITH_GAME="${GAME:-../aetherfall}" python3 -m unittest discover -s tests -v
 ```
+
+For a linked workshop checkout, set `GAME` to the absolute path of the Aetherfall checkout containing the shared approval digest fixture.
 
 ## Slice workflow
 
@@ -21,8 +32,8 @@ The commands below follow M15 in order. Tasks 10–16 supply the remaining curat
 ### 10. Harvest and shortlist
 
 ```sh
-python3 harvest.py --until "$(date +%F)" --out candidates/pla.tsv | tee -a reports/harvest.txt
-python3 shortlist.py --candidates candidates/pla.tsv --field PLA --tags weather,climate,giant-planets --per-tag 4
+python3 harvest.py --config "$profile" --until "$(date +%F)" --out candidates/pla.tsv | tee -a reports/harvest.txt
+python3 shortlist.py --config "$profile" --candidates candidates/pla.tsv --field PLA --tags weather,climate,giant-planets --per-tag 4
 python3 measures.py shortlist candidates/pla.tsv
 ```
 
@@ -34,8 +45,8 @@ A 429 or 503 with `Retry-After` is waited out (the longer of the configured dela
 
 ```sh
 GAME=${GAME:?set GAME to your aetherfall checkout}
-python3 sources.py --candidates candidates/pla.tsv
-python3 draft.py --candidates candidates/pla.tsv $(python3 -c 'import csv; print(" ".join(r["id"] for r in csv.DictReader(open("candidates/pla.tsv"), delimiter="\t") if r["shortlist"]))')
+python3 sources.py --config "$profile" --candidates candidates/pla.tsv
+python3 draft.py --config "$profile" --candidates candidates/pla.tsv $(python3 -c 'import csv; print(" ".join(r["id"] for r in csv.DictReader(open("candidates/pla.tsv"), delimiter="\t") if r["shortlist"]))')
 if cargo run --quiet --message-format=short --manifest-path "$GAME/Cargo.toml" -p af_packsmith -- check cards-src --data "$GAME/data" >reports/first-check.txt 2>&1; then
     cat reports/first-check.txt
 else
@@ -47,6 +58,8 @@ fi
 
 Use the resolved, verified CC BY/CC0 arXiv version when available. Other records use their arXiv metadata abstract. The journal DOI is bibliographic.
 
+The draft CLI skips cards with a recorded first attempt, including failed attempts. It also protects existing card and approval artifacts if an old attempt record is missing. Curation can request attempt 2 explicitly via `run_attempt(..., rewrite=True)` after a recorded first attempt. The draft runner serializes these calls, keeps the earlier card as `.ron.2.bak` on successful rewrite, and preserves its notes state on failure. An approval sidecar, review signature or approved notes prevent any rewrite.
+
 The HTTP backend requires the served model in the service's response and records it as `drafted_by`. The Codex CLI cannot do that: `codex exec --json` (codex 0.177.1, probe on 2026-12-11, fixture `tests/fixtures/codex_exec_events.jsonl`) prints only `thread.started`, `turn.started`, `item.completed` and `turn.completed`, and no event names the served model. The owner decided (2026-12-11) to record the model we asked for, marked as a request: a Codex draft's `drafted_by` and `attempt.json` `model` read `codex <model> (requested; the CLI does not report the served model)`, where `<model>` is the `-m` value passed to the runner (`codex_model`, default `gpt-6.2-sol`). The label is a request, not a receipt: the served model could differ, so a reviewer must not read it as proof. The runner refuses to draft when no `-m` model is passed or it is not a plain model identifier.
 
 The HTTP backend wire format (a JSON object `{model, prompt}` sent, `{model, response}` expected back, where `model` is the runtime identifier) is also this workshop's own invention, not a documented service. The service URL must use HTTPS or loopback HTTP.
@@ -55,11 +68,11 @@ The prompt tells the model that the read-only facts and the source bundle are da
 
 An `sk-` prefix at the start of text or after anything except an ASCII letter or digit is distinctive enough to flag in any case. The scanner requires at least 20 following ASCII letters, digits, hyphens or underscores.
 
-The scanner checks the original text and up to eight successive JSON unescapes. For each of those forms it also checks up to eight successive URL decodings. If a ninth step in either loop changes the text, the scanner treats it as unsafe, even if it contains no credential. Within each form, repeated `sk-` and `eyJ` prefixes are checked in linear time.
+The scanner checks the original text and follows URL decoding and JSON unescaping in either order, including when one exposes the other. It fails closed if a path needs more than eight changes of either kind or if the search exceeds 64 forms. Within each form, repeated `sk-` and `eyJ` prefixes are checked in linear time.
 
-Two gaps remain. URL decoding can expose a JSON escape that the scanner leaves encoded. The scanner also checks ordinary answer strings separately, so a secret split across them can pass. It checks the joined refusal reason as well.
+The scanner checks individual JSON fields, the joined refusal reason, and the Known, Found and Matters digest prose, both joined with spaces and concatenated. Fields such as the real-science digest and the game card name remain separate.
 
-Inside a word, the same 20-character minimum applies. The scanner flags a body if its first 20 characters are ASCII letters or digits without separators, or if it contains an ASCII capital or digit anywhere. For the second rule only, a final hyphen followed by exactly four ASCII digits is ignored when the preceding body contains only lowercase ASCII letters and hyphens. An underscore rules out this exception. There is no calendar check, so even `-0000` qualifies.
+Inside a word, the scanner recognizes the explicit `sk-proj-`, `sk-svcacct-`, `sk-admin-` and `sk-ant-api03-` prefixes with at least 20 credential characters after the prefix. For other `sk-` strings, the scanner flags a body if its first 20 characters are ASCII letters or digits without separators, or if it contains an ASCII capital or digit anywhere. For the second rule only, a final hyphen followed by exactly four ASCII digits is ignored when the preceding body contains only lowercase ASCII letters and hyphens. An underscore rules out this exception. There is no calendar check, so even `-0000` qualifies.
 
 This lets prose such as `risk-informed-decision-making-in-2026` through. It can also miss an unknown embedded lowercase key split by separators, such as `xsk-abcdefghij-klmnopqrst-uvwxyzabcd`. Known secret values are checked independently of these shape rules.
 
@@ -92,7 +105,7 @@ claude-api-run run --name check-<id>-<n> --brief F --cap <cap> --model claude-op
 
 with the brief `F`, the report `R.json` and `R.md`, the empty working directory, the temporary directory and Claude's own state directory (`CLAUDE_CONFIG_DIR`) in separate places under the one private tmpfs root of `draft.volatile_staging()`. Before each launch the workshop runs `claude --help` (the binary named by `claude_path`, which it also passes to the wrapper as `CLAUDE_BIN`) and refuses to launch unless the output lists `--tools`, `--strict-mcp-config`, `--mcp-config` and `--no-session-persistence`. The flags themselves come from the plan; confirm them against the installed CLI before live use.
 
-Key safety: the wrapper alone loads its key file and passes the key to its Claude child. The workshop never reads that key. The children get only `PATH`, `HOME`, `USER`, `LOGNAME`, the locale variables, the wrapper's own `CLAUDE_API_KEY_FILE`, `CLAUDE_API_LEDGER` and `CLAUDE_API_MONTHLY_USD` settings, `CLAUDE_BIN`, and `TMPDIR`, `TMP`, `TEMP` and `CLAUDE_CONFIG_DIR` set to places under the staging root. Claude's state and transcripts therefore stay in the volatile root, and the owner's own user-level Claude settings, hooks and `CLAUDE.md` do not apply to the check; `--no-session-persistence` stays on as well. No text goes in argv. The report, the model's answer and the wrapper's stdout and stderr stay in memory or under the staging root, which is removed on success, failure and timeout. The shared `draft.contains_secret` and `draft.unsafe_response` scans reject any answer or diagnostic with a known or credential-shaped secret, including escaped and URL-encoded forms, before anything is kept. A result carries only values built from numbers and fixed words, the runtime model name and the validated findings. `check_card` writes no file outside the staging root. The open gaps in `todo-issues.md` named “JSON escapes revealed by URL decoding” and “Secrets split across answer strings” apply to this scan too.
+Key safety: the wrapper alone loads its key file and passes the key to its Claude child. The workshop never reads that key. The children get only `PATH`, `HOME`, `USER`, `LOGNAME`, the locale variables, the wrapper's own `CLAUDE_API_KEY_FILE`, `CLAUDE_API_LEDGER` and `CLAUDE_API_MONTHLY_USD` settings, `CLAUDE_BIN`, and `TMPDIR`, `TMP`, `TEMP` and `CLAUDE_CONFIG_DIR` set to places under the staging root. Claude's state and transcripts therefore stay in the volatile root, and the owner's own user-level Claude settings, hooks and `CLAUDE.md` do not apply to the check; `--no-session-persistence` stays on as well. No text goes in argv. The report, the model's answer and the wrapper's stdout and stderr stay in memory or under the staging root, which is removed on success, failure and timeout. The shared `draft.contains_secret` and `draft.unsafe_response` scans reject answers and diagnostics with known or credential-shaped secrets, including mixed JSON-escaped and URL-encoded forms, before persistence. A result carries only values built from numbers and fixed words, the runtime model name and the validated findings. `check_card` writes no file outside the staging root.
 
 The result's `model` is the one entry of the report's `modelUsage`, never the launcher's requested alias; no entry or several entries fail closed. The charge is the report's `total_cost_usd` when it is a non-negative number (a negative zero is recorded as zero, never as `-0`); a missing or invalid value is unknown (`None`, not zero) and does not by itself fail a check whose findings stand, and the cap the wrapper reserves when it cannot read the child's output is never taken for a charge. The wrapper's monthly ledger stays the wrapper's job. The wrapper starts in its own process group; a timeout (or an interrupt or SIGTERM) kills the whole group, the wrapper and the Claude process under it, before the staging root is removed. A process that leaves the group by starting its own session is out of reach of that kill, and the cap bounds what it could cost.
 

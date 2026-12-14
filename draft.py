@@ -20,7 +20,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, unquote, urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
-from attempts import attempt_file, card_stem, first_attempt_recorded, next_attempt_number
+from attempts import attempt_file, card_stem, next_attempt_number
 from sources import (
     ARXIV_ID, METADATA_LICENCE, METADATA_LICENCE_URL, NoRedirect, atomic_write, open_licence,
     save_bundle, source_bundle,
@@ -45,6 +45,7 @@ MODEL_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}")
 SECRET_ENV_NAME = re.compile(r"(?:API_?KEY|ACCESS_TOKEN|AUTH_TOKEN|_SECRET(?:_KEY)?$)", re.I)
 MIN_SECRET_LEN = 8
 MAX_DECODINGS = 8
+MAX_DECODED_FORMS = 64
 # The paper text is untrusted and the read-only sandbox can still read files, so an
 # injected instruction could make the model echo a credential it found on disk.
 CREDENTIAL_CHAR = r"[A-Za-z0-9_-]"
@@ -60,6 +61,7 @@ MIN_KEY_LEN = KEY_PREFIX_LEN + MIN_KEY_BODY
 CREDENTIAL_RUN = re.compile(CREDENTIAL_CHAR + rf"{{{MIN_KEY_LEN},}}")
 TRAILING_YEAR_PROSE = re.compile(r"[a-z-]+-[0-9]{4}")
 CREDENTIAL_SHAPES = tuple(re.compile(pattern) for pattern in (
+    r"sk-(?:proj|svcacct|admin|ant-api03)-[A-Za-z0-9_-]{20,}",
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----",
     r"AKIA[0-9A-Z]{16}",  # AWS access key id
     r"gh[pousr]_[A-Za-z0-9]{30,}",  # GitHub token
@@ -67,6 +69,7 @@ CREDENTIAL_SHAPES = tuple(re.compile(pattern) for pattern in (
 ESCAPE = re.compile(r'\\u[dD][89aAbB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}'
                     r'|\\(?:u[0-9a-fA-F]{4}|["/\\bfnrt])')
 HTTP_HEADER = re.compile(r"[A-Za-z0-9!#$%&'*+.^_`|~-]+")
+REVIEW_SIGNATURE = re.compile(r'^\s*reviewed_(?:by|on):\s*"[^"\r\n]', re.M)
 
 
 @dataclass(frozen=True)
@@ -175,29 +178,33 @@ def has_credential_shape(text):
             or any(shape.search(text) for shape in CREDENTIAL_SHAPES))
 
 
+def unescape_json(text):
+    return ESCAPE.sub(lambda match: json.loads('"' + match[0] + '"'), text)
+
+
 def contains_secret(text, sensitive):
     """True if text holds a known secret value or anything shaped like a credential."""
     if not text:
         return False
 
-    # A transport envelope may itself contain a JSON answer with escaped values.
-    # Scan the original and up to eight decoded forms. Further changes are unsafe.
-    for _ in range(MAX_DECODINGS + 1):
-        form = text
-        for _ in range(MAX_DECODINGS + 1):
-            if any(value in form for value in sensitive) or has_credential_shape(form):
-                return True
-            unquoted = unquote(form)
-            if unquoted == form:
-                break
-            form = unquoted
-        else:
+    # Either encoding can expose another layer of the other one.
+    initial = (text, 0, 0)
+    pending = [initial]
+    seen = {initial}
+    while pending:
+        form, url_steps, json_steps = pending.pop()
+        if any(value in form for value in sensitive) or has_credential_shape(form):
             return True
-        decoded = ESCAPE.sub(lambda match: json.loads('"' + match[0] + '"'), text)
-        if decoded == text:
-            return False
-        text = decoded
-    return True
+        for state in ((unquote(form), url_steps + 1, json_steps),
+                      (unescape_json(form), url_steps, json_steps + 1)):
+            decoded, url_count, json_count = state
+            if decoded == form or state in seen:
+                continue
+            if max(url_count, json_count) > MAX_DECODINGS or len(seen) == MAX_DECODED_FORMS:
+                return True
+            seen.add(state)
+            pending.append(state)
+    return False
 
 
 def codex_argv(config, result_path):
@@ -408,12 +415,26 @@ def answer_strings(value):
             yield from answer_strings(item)
 
 
+def rendered_answer_text(answer):
+    reason = refusal(answer)
+    if reason is not None:
+        yield reason
+    digest = answer.get("part_a") if isinstance(answer, dict) else None
+    if isinstance(digest, dict):
+        # The app puts Known and the first Found sentence in one Trial lead.
+        # The workshop's mechanical word count joins the entire digest.
+        prose = [digest.get(field, "") for field in ("known", "found", "matters")]
+        if all(isinstance(value, str) for value in prose):
+            yield " ".join(prose)
+            yield "".join(prose)
+
+
 def unsafe_response(text, sensitive):
     if contains_secret(text, sensitive):
         return True
     try:
         answer = decode_answer(text)
-        return (contains_secret(refusal(answer), sensitive)
+        return (any(contains_secret(value, sensitive) for value in rendered_answer_text(answer))
                 or any(contains_secret(value, sensitive) for value in answer_strings(answer)))
     except ValueError:
         # Keep safe malformed responses for the normal evaluation diagnostic.
@@ -756,6 +777,10 @@ class SourceRefused(ValueError):
     """The source bundle may not be saved or sent; the message is the safe reason."""
 
 
+class DraftSkipped(ValueError):
+    """This card already has the evidence the requested draft would replace."""
+
+
 def prepared_bundle(candidate, config, root):
     """The candidate's source bundle, saved under source-bundles/ once it is shown secret-free."""
     bundle = source_bundle(candidate, config, root / "papers")
@@ -765,19 +790,63 @@ def prepared_bundle(candidate, config, root):
     return bundle
 
 
-def run_attempt(card_id, candidates, root, drafts, config, today):
-    """Record the next attempt for this card, numbered from the first free number."""
+def prior_card_directory(root, stem, rewrite):
+    existing = None
+    for field in FIELDS:
+        cards = root / "cards-src" / field
+        card = cards / f"{stem}.ron"
+        notes = card.with_suffix(".notes.md")
+        if os.path.lexists(card.with_suffix(".approval.json")):
+            raise DraftSkipped("approval sidecar already exists")
+        if os.path.lexists(card):
+            if REVIEW_SIGNATURE.search(card.read_text(encoding="utf-8")):
+                raise DraftSkipped("card already has a review signature")
+            if not rewrite:
+                raise DraftSkipped("card already exists")
+        if os.path.lexists(notes):
+            first = notes.read_text(encoding="utf-8").partition("\n")[0]
+            if first == "state: approved":
+                raise DraftSkipped("card notes already record approval")
+            if not rewrite and first == "state: drafted":
+                raise DraftSkipped("card notes already record a draft")
+        if os.path.lexists(card) or os.path.lexists(notes):
+            if existing is not None:
+                raise DraftSkipped("card artifacts exist in multiple fields")
+            existing = cards
+    return existing
+
+
+def run_attempt(card_id, candidates, root, drafts, config, today, *, rewrite=False):
+    """Record a first draft, or one explicitly requested curation rewrite."""
+    drafts.mkdir(parents=True, exist_ok=True)
+    lock = os.open(drafts, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return record_attempt(card_id, candidates, root, drafts, config, today, rewrite)
+    finally:
+        os.close(lock)
+
+
+def record_attempt(card_id, candidates, root, drafts, config, today, rewrite):
     stem = card_stem(card_id)
     number = next_attempt_number(drafts, card_id)
+    if not rewrite and number != 1:
+        raise DraftSkipped("first attempt already recorded")
+    if rewrite and number != 2:
+        raise DraftSkipped("rewrite requires only a recorded first attempt")
+    existing = prior_card_directory(root, stem, rewrite)
     attempt_path = attempt_file(drafts, card_id, number)
     attempt = DraftAttempt(card_id, number, error="interrupted attempt")
     atomic_write(attempt_path, json.dumps(asdict(attempt), indent=2) + "\n")
-    field = "PLA"
+    cards = existing or root / "cards-src" / "PLA"
     bundle, answer, card = None, None, None
     try:
         candidate = read_candidate(candidates, card_id)
         if candidate.get("fields") in FIELDS:
-            field = candidate["fields"]
+            candidate_cards = root / "cards-src" / candidate["fields"]
+            if existing is not None and candidate_cards != existing:
+                raise ValueError("candidate field differs from prior draft")
+            cards = candidate_cards
         validate_candidate(candidate, card_id)
         bundle = prepared_bundle(candidate, config, root)
         attempt.bundle_digest = bundle.digest
@@ -795,7 +864,6 @@ def run_attempt(card_id, candidates, root, drafts, config, today):
     except (OSError, ValueError, csv.Error):
         attempt.error = "discarded: invalid candidate, source or attempt file"
 
-    cards = root / "cards-src" / field
     cards.mkdir(parents=True, exist_ok=True)
     card_path = cards / f"{stem}.ron"
     note_path = cards / f"{stem}.notes.md"
@@ -804,12 +872,19 @@ def run_attempt(card_id, candidates, root, drafts, config, today):
             os.link(card_path, card_path.with_suffix(f".ron.{number}.bak"))
         atomic_write(card_path, card)
         attempt.card_path = str(card_path.relative_to(root))
-    state = "drafted" if card is not None else "shortlisted"
-    previous = note_path.read_text(encoding="utf-8").partition("\n")[2] if note_path.exists() else ""
+    previous_state, _, previous = (note_path.read_text(encoding="utf-8").partition("\n")
+                                   if note_path.exists() else ("", "", ""))
+    if card is not None:
+        state = "state: drafted"
+    elif previous_state.startswith("state: "):
+        state = previous_state
+    else:
+        state = "state: drafted" if card_path.exists() else "state: shortlisted"
+        previous = f"{previous_state}\n{previous}" if previous_state else previous
     if previous and not previous.endswith("\n"):
         previous += "\n"
     entry = note_entry(number, today, bundle.mode if bundle else "unavailable", answer, attempt.error)
-    atomic_write(note_path, f"state: {state}\n{previous}\n{entry}")
+    atomic_write(note_path, f"{state}\n{previous}\n{entry}")
     atomic_write(attempt_path, json.dumps(asdict(attempt), indent=2) + "\n")
     if attempt.error == "discarded: invalid candidate, source or attempt file":
         print(f"{card_id}: invalid candidate, source or attempt file", file=sys.stderr)
@@ -837,30 +912,19 @@ def draft_main(argv, config=None):
 
     drafted = skipped = 0
     drafts = args.root / "drafts"
-    try:
-        drafts.mkdir(parents=True, exist_ok=True)
-        lock = os.open(drafts, os.O_RDONLY | os.O_DIRECTORY)
-    except OSError:
-        print("cannot open the draft directory", file=sys.stderr)
-        return 2
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        for card_id in args.ids:
-            if (not card_id.startswith("arxiv:") or not ARXIV_ID.fullmatch(card_id[6:])
-                    or contains_secret(card_id, sensitive)):
-                print("invalid arXiv card id", file=sys.stderr)
-                continue
-            if first_attempt_recorded(drafts, card_id):
-                print(f"{card_id}: first attempt already recorded; skipped", file=sys.stderr)
-                skipped += 1
-                continue
-            try:
-                drafted += run_attempt(card_id, args.candidates, args.root, drafts, config,
-                                       date.today().isoformat())
-            except (OSError, UnicodeError):
-                print(f"{card_id}: cannot write draft artifacts", file=sys.stderr)
-    finally:
-        os.close(lock)
+    for card_id in args.ids:
+        if (not card_id.startswith("arxiv:") or not ARXIV_ID.fullmatch(card_id[6:])
+                or contains_secret(card_id, sensitive)):
+            print("invalid arXiv card id", file=sys.stderr)
+            continue
+        try:
+            drafted += run_attempt(card_id, args.candidates, args.root, drafts, config,
+                                   date.today().isoformat())
+        except DraftSkipped as skipped_draft:
+            print(f"{card_id}: {skipped_draft}; skipped", file=sys.stderr)
+            skipped += 1
+        except (OSError, UnicodeError):
+            print(f"{card_id}: cannot write draft artifacts", file=sys.stderr)
     total = len(args.ids) - skipped
     failed = total - drafted
     print(f"drafted {drafted} of {total} candidates; {failed} failed")

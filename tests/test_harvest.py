@@ -248,6 +248,17 @@ class Harvest(unittest.TestCase):
         self.assertEqual(request.get_header("User-agent"),
                          "packsmith-harvest/0.1 (workshop@example.test)")
 
+    def test_private_profile_supplies_contact_and_defaults(self):
+        with tempfile.TemporaryDirectory() as root:
+            profile = Path(root) / "private.toml"
+            profile.write_text((ROOT / "config.toml").read_text().replace(
+                'contact = ""', 'contact = "team@example.test"'))
+            args = parse_args(["--config", str(profile), "--until", "2026-12-20",
+                               "--out", "x.tsv", "--tags", "weather"])
+            self.assertEqual(args.harvest["contact"], "team@example.test")
+            self.assertEqual(args.sets, test_config()["sets"])
+            self.assertEqual(args.tags, ["weather"])
+
     def test_the_list_flags_default_to_the_config(self):
         flags = ["--until", "2026-12-20", "--out", "x.tsv"]
         config = test_config()
