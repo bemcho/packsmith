@@ -10,6 +10,7 @@ client = "packsmith-harvest/0.1"                # V3 L1736
 contact = ""                                    # V3 L1736: the owner sets a team address
 
 [draft]
+# Set openai_data_use = "licensed-material" only with owner approval.
 backend = "codex"            # O-draft: Codex saved login
 codex_model = "gpt-6.2-sol"  # O-draft: OpenAI GPT-6.2 Sol
 codex_effort = "high"        # O-draft
@@ -25,6 +26,9 @@ input = { cc_by = "full-text", cc0 = "full-text", other = "abstract-and-release"
 backend = "claude-api-run"
 model = "claude-opus-5-5"
 cap = "" # M15-D19: the owner sets a positive USD hard cap per run
+# For a shared campaign limit, set both in your private profile and initialize once.
+# budget_usd = "15.00"
+# ledger = "/absolute/private/path/to/packsmith.sqlite3"
 tool_path = "claude-api-run"
 claude_path = "claude"  # the CLI the wrapper starts (CLAUDE_BIN); `claude --help` must list the tool and session flags
 timeout_s = 900         # wall-clock limit per check run

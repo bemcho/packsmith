@@ -16,11 +16,12 @@ import tomllib
 import unittest
 from unittest.mock import patch
 
+from budget import Budget, Exhausted
 from check import (
     FINAL_FINDINGS, HARDENING_FLAGS, INDEPENDENT_FINDINGS, MAX_FINDING_TEXT_CHARS, NO_CAP, NOT_SUCCESS,
     TEXT_TOO_LONG, UNAVAILABLE, UNSUPPORTED_CLAUDE, CheckRequestError, CheckResultMismatch,
     FindingsRefused, card_digest, check_card, final_checklist, kill_process_group, prompt_text,
-    read_card, reported_cost, run_in_own_group, signed_card_digest,
+    read_card, reported_cost, run_in_own_group, signed_card_digest, stage_run,
 )
 from draft import read_candidate, skeleton
 from shortlist import HEALTH_EXCLUSIONS, NEVER_LIST
@@ -124,10 +125,6 @@ def malformed_signature_variants(data):
     }
 
 
-def staging_roots():
-    return {path.name for path in Path("/dev/shm").glob("packsmith-*")}
-
-
 def workshop_files():
     return sorted(str(path) for path in ROOT.rglob("*")
                   if "__pycache__" not in path.parts and ".git" not in path.parts)
@@ -205,13 +202,20 @@ class Rig:
         return check_table(**{"tool_path": str(self.wrapper), "claude_path": str(self.claude), **changes})
 
     def check(self, attempt=1, run=run_in_own_group, **changes):
-        roots, files = staging_roots(), workshop_files()
+        files = workshop_files()
+        # Other workshop processes can legitimately own staging directories concurrently.
+        self.roots = []
+
+        def track_root(root, brief):
+            self.roots.append(root)
+            return stage_run(root, brief)
+
         with (redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err,
-              self.test.assertNoLogs()):
+              self.test.assertNoLogs(), patch("check.stage_run", track_root)):
             result = check_card(self.card_path, self.bundle, self.table(**changes), attempt,
                                 run=run, today=lambda: CHECKED)
         self.test.assertEqual((out.getvalue(), err.getvalue()), ("", ""))
-        self.test.assertEqual(staging_roots() - roots, set())
+        self.test.assertFalse(any(root.exists() for root in self.roots))
         self.test.assertEqual(workshop_files(), files)
         return result
 
@@ -307,6 +311,77 @@ class DigestRules(unittest.TestCase):
         noted = unsigned.replace(b"retraction_checked_on", b'reviewed_by_note: "x",\n        retraction_checked_on')
         self.assertNotEqual(noted, unsigned)
         self.assertNotEqual(card_digest(noted), card_digest(unsigned))
+
+
+class CampaignBudget(unittest.TestCase):
+    def setUp(self):
+        self.rig = Rig(self)
+        self.budget = Budget(self.rig.dir / "budget.sqlite", Decimal("0.24"))
+        self.budget.initialize()
+        self.config = dict(budget_usd="0.24", ledger=str(self.budget.ledger))
+
+    def test_retry_uses_only_remaining_and_stops_before_another_call(self):
+        for attempt, expected in ((1, "0.24"), (2, "0.12")):
+            self.assertTrue(self.rig.check(attempt=attempt, **self.config).passed)
+            argv = self.rig.call().argv
+            self.assertEqual(argv[argv.index("--cap") + 1], expected)
+        (self.rig.dir / "wrapper/record.json").unlink()
+        self.assertIn("ask the owner", self.rig.check(**self.config).error)
+        self.assertIsNone(self.rig.call())
+
+    def test_no_receipt_holds_the_cap_even_after_restart(self):
+        behaviour = load_fixture("check_pass.json")
+        del behaviour["report"]["total_cost_usd"]
+        self.rig.behave(behaviour)
+        self.assertIsNone(self.rig.check(**self.config).cost_usd)
+        with self.assertRaises(FileExistsError):
+            self.budget.initialize()
+        self.assertEqual(self.budget.remaining(), 0)
+
+    def test_failed_check_still_counts_reported_charge(self):
+        behaviour = load_fixture("check_pass.json")
+        behaviour["exit_code"] = 1
+        self.rig.behave(behaviour)
+        self.assertFalse(self.rig.check(**self.config).passed)
+        self.assertEqual(self.budget.remaining(), Decimal("0.12"))
+
+    def test_offline_preflight_requires_permission_and_does_not_spend(self):
+        from preflight import verify
+        from check import CheckFailed
+
+        config = tomllib.loads((ROOT / "config.toml").read_text())
+        config["check"] = self.rig.table(**self.config)
+        config["harvest"]["contact"] = "team@example.test"
+        with self.assertRaisesRegex(CheckFailed, "approval"):
+            verify(config)
+        config["draft"]["openai_data_use"] = "licensed-material"
+        with patch("preflight.subprocess.run") as login:
+            login.return_value.returncode = 0
+            self.assertEqual(verify(config), Decimal("0.24"))
+            self.assertEqual(login.call_args.args[0], ["codex", "login", "status"])
+            login.return_value.returncode = 1
+            with self.assertRaisesRegex(CheckFailed, "login"):
+                verify(config)
+        self.assertIsNone(self.rig.call())
+
+    def test_missing_ledger_and_partial_settings_refuse_launch(self):
+        self.budget.ledger.unlink()
+        for config in (self.config, dict(ledger="relative"), dict(budget_usd="1")):
+            self.assertFalse(self.rig.check(**config).passed)
+            self.assertIsNone(self.rig.call())
+
+    def test_parallel_runs_cannot_double_reserve(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def reserve(_):
+            try:
+                return self.budget.reserve(Decimal("0.15"))[1]
+            except Exhausted:
+                return Decimal(0)
+
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            self.assertEqual(sorted(pool.map(reserve, range(4))),
+                             [0, 0, Decimal("0.09"), Decimal("0.15")])
 
 
 class Wrapper(unittest.TestCase):
@@ -627,10 +702,10 @@ class ProcessGroup(unittest.TestCase):
     def test_a_timeout_kills_the_wrapper_and_its_children_before_the_root_is_removed(self):
         rig = Rig(self)
         install(rig.wrapper, SLEEPING_WRAPPER)  # replaces the fake: it starts a sleeping child and waits
-        roots_before, roots_at_kill = staging_roots(), []
+        roots_at_kill = []
 
         def spying_kill(leader):
-            roots_at_kill.append(staging_roots() - roots_before)
+            roots_at_kill.append([root for root in rig.roots if root.exists()])
             kill_process_group(leader)
 
         with patch("check.kill_process_group", spying_kill):

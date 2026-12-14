@@ -4,15 +4,26 @@ Packsmith is the Python 3.11+ content workshop for Aetherfall’s real-science c
 
 ## Before live workshop runs
 
-The owner supplies a team contact in `[harvest].contact`, a positive USD cap per run in `[check].cap`, and the saved Codex login used by the default GPT-6.2 Sol drafter. Record the Codex account’s no-training setting or the H42 accepted risk limited to CC0 abstracts and CC BY/CC0 full text. Other model-bound material waits for data-use confirmation. The owner resolved the seven V3 9.5 questions.
+Copy the template into a private profile outside the checkout. Supply the team address in `[harvest].contact`. Set `[draft].openai_data_use = "licensed-material"` only after owner consent. This records permission to send eligible research to OpenAI. It does not change account training settings or relax the source licence rules. Use the saved Codex login for drafting and a separate OpenAI reviewer. Follow the Aetherfall owner override for any paid fallback through Dark Factory after a confirmed capacity, quota or rate-limit failure.
 
-The independent checker uses Claude Opus through `claude-api-run` from agentic-tooling commit `671887f` or a descendant retaining the decoded-result scrubbing fix. The wrapper supplies its key only to its child. Check the actual runtime model receipts, the wrapper’s sanitization and the private tmpfs staging boundary (`/dev/shm`; tmpfs may swap to disk under memory pressure, so assume encrypted swap or accept that residual risk; SIGTERM and normal exit remove the staging root, SIGKILL or a power loss leave a `packsmith-*` directory until reboot) with synthetic keys before live use. Verify the installed CLI's tool-disabling and session flags with `claude --help` and the wrapper’s `--` passthrough. Use a fake or synthetic-key check to confirm that all tools, including MCP, are disabled. Inspect the Claude transcript store (the check points `CLAUDE_CONFIG_DIR` at a directory in the staging root, so confirm the installed CLI honours it and that nothing appears under `~/.claude/projects/`), wrapper reports and Codex session output to verify session data is disabled or confined to the volatile root. The live checks require those prerequisites.
+Set `[check].cap` to the per-attempt limit, `budget_usd` to the total and `ledger` to one absolute path in a private local state directory shared by all workshop checkouts. Run the offline preflight with `--init-ledger` once for a new budget, then omit that flag. Preflight checks login status, volatile staging, wrapper availability and installed CLI flags without calling a model.
+
+```sh
+profile="$HOME/.config/packsmith/config.toml"
+python3 preflight.py --config "$profile"
+```
+
+Pass the same profile to each script and its `[check]` table to `check_card`. Packsmith reserves the smaller of the remaining budget and the attempt cap before each wrapper call. A reported charge replaces that reservation even if the check fails. Missing receipts and interrupted calls hold the full amount. Preserve the ledger and ask the owner before spending more when exhausted. The ledger covers Packsmith wrapper calls only. Account for separately launched Dark Factory jobs against the same allowance before starting them.
+
+The standalone paid checker uses the configured model through `claude-api-run`. Use a wrapper with decoded-result and encoded-key scrubbing. This helper does not schedule Dark Factory reviews. The wrapper supplies its key only to its child. Check the actual runtime model receipts, the wrapper’s sanitization and the private tmpfs staging boundary (`/dev/shm`; tmpfs may swap to disk under memory pressure, so assume encrypted swap or accept that residual risk; SIGTERM and normal exit remove the staging root, SIGKILL or a power loss leave a `packsmith-*` directory until reboot) with synthetic keys before live use. Verify the installed CLI's tool-disabling and session flags with `claude --help` and the wrapper’s `--` passthrough. Use a fake or synthetic-key check to confirm that all tools, including MCP, are disabled. Inspect the Claude transcript store (the check points `CLAUDE_CONFIG_DIR` at a directory in the staging root, so confirm the installed CLI honours it and that nothing appears under `~/.claude/projects/`), wrapper reports and Codex session output to verify session data is disabled or confined to the volatile root. The live checks require those prerequisites.
 
 Keep papers, source bundles, secrets and caches local. The offline gate uses fakes and fixtures and needs no credentials:
 
 ```sh
-python3 -m unittest discover -s tests -v
+PACKSMITH_GAME="${GAME:-../aetherfall}" python3 -m unittest discover -s tests -v
 ```
+
+For a linked workshop checkout, set `GAME` to the absolute path of the Aetherfall checkout containing the shared approval digest fixture.
 
 ## Slice workflow
 
@@ -21,8 +32,8 @@ The commands below follow M15 in order. Tasks 10–16 supply the remaining curat
 ### 10. Harvest and shortlist
 
 ```sh
-python3 harvest.py --until "$(date +%F)" --out candidates/pla.tsv | tee -a reports/harvest.txt
-python3 shortlist.py --candidates candidates/pla.tsv --field PLA --tags weather,climate,giant-planets --per-tag 4
+python3 harvest.py --config "$profile" --until "$(date +%F)" --out candidates/pla.tsv | tee -a reports/harvest.txt
+python3 shortlist.py --config "$profile" --candidates candidates/pla.tsv --field PLA --tags weather,climate,giant-planets --per-tag 4
 python3 measures.py shortlist candidates/pla.tsv
 ```
 
@@ -34,8 +45,8 @@ A 429 or 503 with `Retry-After` is waited out (the longer of the configured dela
 
 ```sh
 GAME=${GAME:?set GAME to your aetherfall checkout}
-python3 sources.py --candidates candidates/pla.tsv
-python3 draft.py --candidates candidates/pla.tsv $(python3 -c 'import csv; print(" ".join(r["id"] for r in csv.DictReader(open("candidates/pla.tsv"), delimiter="\t") if r["shortlist"]))')
+python3 sources.py --config "$profile" --candidates candidates/pla.tsv
+python3 draft.py --config "$profile" --candidates candidates/pla.tsv $(python3 -c 'import csv; print(" ".join(r["id"] for r in csv.DictReader(open("candidates/pla.tsv"), delimiter="\t") if r["shortlist"]))')
 if cargo run --quiet --message-format=short --manifest-path "$GAME/Cargo.toml" -p af_packsmith -- check cards-src --data "$GAME/data" >reports/first-check.txt 2>&1; then
     cat reports/first-check.txt
 else

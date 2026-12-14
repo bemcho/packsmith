@@ -8,7 +8,7 @@ argv and keeps every raw reply inside one private tmpfs staging root that is rem
 
 from collections import Counter
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import json
@@ -16,9 +16,11 @@ import os
 from pathlib import Path
 import re
 import signal
+import sqlite3
 import subprocess
 
 from attempts import card_stem
+from budget import Budget, Exhausted
 from draft import (
     MODEL_ID, contains_secret, decode_answer, is_positive_seconds, secrets, unsafe_response,
     volatile_staging,
@@ -176,6 +178,7 @@ class CheckSettings:
     model: str
     cap: Decimal
     timeout_s: float
+    budget: Budget | None = None
 
 
 @dataclass(frozen=True)
@@ -352,12 +355,19 @@ def positive_seconds(value):
 def check_settings(config):
     if config.get("backend", BACKEND) != BACKEND:
         raise CheckFailed("unknown check backend")
+    budget = None
+    if "budget_usd" in config or "ledger" in config:
+        path = config.get("ledger")
+        if not isinstance(path, str) or not Path(path).is_absolute():
+            raise CheckFailed("[check] budget needs an absolute ledger path")
+        budget = Budget(Path(path), positive_cap(config.get("budget_usd")))
     return CheckSettings(
         tool_path=executable_reference(config.get("tool_path"), "tool_path"),
         claude_path=executable_reference(config.get("claude_path", "claude"), "claude_path"),
         model=model_identifier(config.get("model")),
         cap=positive_cap(config.get("cap")),
-        timeout_s=positive_seconds(config.get("timeout_s", DEFAULT_TIMEOUT_S)))
+        timeout_s=positive_seconds(config.get("timeout_s", DEFAULT_TIMEOUT_S)),
+        budget=budget)
 
 
 # --- The staged, capped run.
@@ -492,11 +502,23 @@ def launch(settings, name, brief, sensitive, run):
             argv = wrapper_argv(settings, name, stage)
             if any(contains_secret(arg, sensitive) for arg in argv):
                 raise CheckFailed("request contains a secret")
+            if settings.budget:
+                reservation, cap = settings.budget.reserve(settings.cap)
+                argv = wrapper_argv(replace(settings, cap=cap), name, stage)
             completed = run(argv, cwd=stage.cwd, env=env, text=True, capture_output=True,
                             timeout=settings.timeout_s)
             unsafe = any(contains_secret(text, sensitive)
                          for text in (completed.stdout, completed.stderr))
-            return Outcome(completed.returncode, unsafe, read_report(stage.report_json))
+            report = read_report(stage.report_json)
+            if settings.budget and report is not None:
+                cost = reported_cost(report)
+                if cost is not None:
+                    settings.budget.settle(reservation, cost)
+            return Outcome(completed.returncode, unsafe, report)
+    except Exhausted as error:
+        raise CheckFailed("Packsmith budget exhausted, ask the owner before continuing") from error
+    except (sqlite3.Error, ArithmeticError) as error:
+        raise CheckFailed("Packsmith budget unavailable") from error
     except subprocess.TimeoutExpired as error:
         raise CheckFailed("timeout") from error
     except UnicodeError as error:

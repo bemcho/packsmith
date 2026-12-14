@@ -53,13 +53,22 @@ def iso_date(value):
     raise argparse.ArgumentTypeError("expected YYYY-MM-DD")
 
 
-def parse_args(argv, config):
+def parse_args(argv, config=None):
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path, default=Path("config.toml"))
     parser.add_argument("--until", type=iso_date, required=True)
     parser.add_argument("--out", type=Path, required=True)
     for key in ("sets", "categories", "tags"):
-        parser.add_argument(f"--{key}", type=csv_list, default=list(config[key]))
-    return parser.parse_args(argv)
+        parser.add_argument(f"--{key}", type=csv_list)
+    args = parser.parse_args(argv)
+    if config is None:
+        with args.config.open("rb") as stream:
+            config = tomllib.load(stream)["harvest"]
+    for key in ("sets", "categories", "tags"):
+        if getattr(args, key) is None:
+            setattr(args, key, list(config[key]))
+    args.harvest = config
+    return args
 
 
 def matches(text, keyword):
@@ -287,10 +296,12 @@ def harvest(config, args, fetch, sleep):
 
 
 def main(argv=None, config=None):
-    if config is None:
-        with Path("config.toml").open("rb") as stream:
-            config = tomllib.load(stream)["harvest"]
-    args = parse_args(argv, config)
+    try:
+        args = parse_args(argv, config)
+        config = args.harvest
+    except (OSError, KeyError, ValueError, TypeError):
+        print("harvest: invalid or unavailable configuration", file=sys.stderr)
+        return 2
 
     def fetch(url):
         request = Request(url, headers={"User-Agent": f"{config['client']} ({config['contact']})"})
