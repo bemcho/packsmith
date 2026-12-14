@@ -3,3 +3,9 @@ $ curl -s -A "packsmith-harvest/0.1" 'https://oaipmh.arxiv.org/oai?verb=ListSets
 <setSpec>physics:astro-ph:EP</setSpec>
 <setSpec>physics:physics:ao-ph</setSpec>
 Both M15-D16 sets are served; config.toml `sets` is unchanged.
+
+ListSets 2026-12-14
+$ curl --connect-timeout 8 --max-time 22 -fsS -A "packsmith-harvest/0.1" 'https://oaipmh.arxiv.org/oai?verb=ListSets' | grep -o '<setSpec>[^<]*</setSpec>' | grep -E 'astro-ph:EP|ao-ph'
+<setSpec>physics:astro-ph:EP</setSpec>
+<setSpec>physics:physics:ao-ph</setSpec>
+Both M15-D16 sets are served; config.toml `sets` is unchanged.
