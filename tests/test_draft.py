@@ -14,7 +14,7 @@ from urllib.parse import quote
 from unittest.mock import Mock, patch
 
 from draft import (
-    attribution, byline, contains_secret, draft_main, fact_keys, is_tmpfs, notes, parse_answer,
+    DraftSkipped, attribution, byline, contains_secret, draft_main, fact_keys, is_tmpfs, notes, parse_answer,
     prompt, read_candidate, ron_str, run_attempt, secrets, send, skeleton, volatile_staging,
 )
 from harvest import write_tsv
@@ -66,7 +66,8 @@ def cli(root, runner, cfg=None, candidates=CANDIDATES, ids=(CARD,)):
 def draft_again(root, runner):
     """A later attempt called explicitly, as Task 13's rewrite does; the CLI skips attempted ids."""
     with patch("draft.subprocess.run", runner):
-        return run_attempt(CARD, CANDIDATES, Path(root), Path(root) / "drafts", config(), DAY)
+        return run_attempt(CARD, CANDIDATES, Path(root), Path(root) / "drafts", config(), DAY,
+                           rewrite=True)
 
 
 def write_candidates(path, *changes):
@@ -253,6 +254,14 @@ class DraftTests(unittest.TestCase):
                 self.assertTrue(contains_secret(text, {"example/value"}))
         self.assertTrue(contains_secret("example%252fvalue", {"example%2fvalue"}))
 
+    def test_decoding_checks_mixed_url_and_json_layers(self):
+        key = "example/value"
+        for text in ("%5Cu0065xample/value", r"\u002565xample/value",
+                     "%5Cu002565xample%252fvalue"):
+            with self.subTest(text=text):
+                self.assertTrue(contains_secret(text, {key}))
+                self.assertFalse(contains_secret(text, {"another/value"}))
+
     def test_unchanged_url_text_is_safe(self):
         for text in ("plain text", "100% complete", "%zz"):
             self.assertFalse(contains_secret(text, set()))
@@ -280,6 +289,11 @@ class DraftTests(unittest.TestCase):
             with self.subTest(prefix=prefix):
                 self.assertFalse(contains_secret(prefix + LOWERCASE_KEY, set()))
                 self.assertTrue(contains_secret(prefix + LOWERCASE_KEY + "2", set()))
+        for prefix in ("proj", "svcacct", "admin", "ant-api03"):
+            text = f"xsk-{prefix}-abcdefghij-klmnopqrst-0000"
+            with self.subTest(prefix=prefix):
+                self.assertTrue(contains_secret(text, set()))
+        self.assertFalse(contains_secret("risk-projection-for-tides-in-2026", set()))
 
     def test_key_body_threshold_and_trailing_digits(self):
         for prefix in ("sk-", "xsk-"):
@@ -404,6 +418,31 @@ class DraftTests(unittest.TestCase):
             self.assertIn("unsafe response", notes_path(root).read_text())
             self.assertFalse(list((Path(root) / "drafts").glob("*.txt")))
 
+    def test_split_digest_secrets_are_rejected_before_persistence(self):
+        for known, found, key in (("example", "/value", "example/value"),
+                                  ("example", "next value", "example next value"),
+                                  ("example%5C", "u002fvalue", "example/value")):
+            with self.subTest(known=known, found=found), TemporaryDirectory() as root:
+                answer = json.loads(ANSWER)
+                answer["part_a"].update(known=known, found=found)
+                with patch.dict(os.environ, {KEY_NAME: key}):
+                    status, _, _ = cli(root, fake_codex(json.dumps(answer)),
+                                       dict(config(), api_key_env=KEY_NAME))
+                self.assertEqual(status, 1)
+                self.assertEqual(attempt_data(root)["error"], "discarded: no answer (unsafe response)")
+                self.assertIsNone(attempt_data(root)["response_path"])
+                self.assertFalse(card_path(root).exists())
+                self.assertFalse(list((Path(root) / "drafts").glob("*.txt")))
+
+    def test_unrelated_fields_are_not_joined_for_the_secret_scan(self):
+        answer = json.loads(ANSWER)
+        answer["part_a"]["matters"] = "example"
+        answer["part_d"]["name"] = "/value"
+        with TemporaryDirectory() as root, patch.dict(os.environ, {KEY_NAME: "example/value"}):
+            status, _, _ = cli(root, fake_codex(json.dumps(answer)), dict(config(), api_key_env=KEY_NAME))
+            self.assertEqual(status, 0)
+            self.assertTrue(card_path(root).exists())
+
     def test_a_refusal_is_recorded_with_its_reason(self):
         refusal = json.dumps({"part_e": ["Cannot explain this inside the paper's limits."]})
         with TemporaryDirectory() as root:
@@ -515,6 +554,65 @@ class DraftTests(unittest.TestCase):
             self.assertTrue((files / (STEM + ".2.txt")).exists())
             self.assertIn("## draft 1 ", notes_path(root).read_text())
             self.assertIn("## draft 2 ", notes_path(root).read_text())
+
+    def test_direct_draft_requires_explicit_rewrite_and_allows_only_one(self):
+        with TemporaryDirectory() as root:
+            cli(root, fake_codex())
+            before = snapshot(root)
+            with patch("draft.subprocess.run") as runner:
+                with self.assertRaisesRegex(DraftSkipped, "first attempt already recorded"):
+                    run_attempt(CARD, CANDIDATES, Path(root), Path(root) / "drafts", config(), DAY)
+                runner.assert_not_called()
+            self.assertEqual(snapshot(root), before)
+            draft_again(root, fake_codex())
+            before = snapshot(root)
+            runner = Mock(side_effect=fake_codex())
+            with self.assertRaisesRegex(DraftSkipped, "requires only a recorded first attempt"):
+                draft_again(root, runner)
+            runner.assert_not_called()
+            self.assertEqual(snapshot(root), before)
+
+    def test_failed_rewrite_preserves_drafted_state(self):
+        with TemporaryDirectory() as root:
+            cli(root, fake_codex())
+            original = card_path(root).read_bytes()
+            self.assertFalse(draft_again(root, fake_codex("")))
+            self.assertEqual(card_path(root).read_bytes(), original)
+            self.assertTrue(notes_path(root).read_text().startswith("state: drafted\n"))
+            self.assertIn("## draft 2 ", notes_path(root).read_text())
+            self.assertIsNone(attempt_data(root, 2)["card_path"])
+
+    def test_explicit_rewrite_protects_sidecars_signed_cards_and_approved_notes(self):
+        for artifact, reason in (("sidecar", "approval sidecar"), ("signature", "review signature"),
+                                 ("notes", "notes already record approval")):
+            with self.subTest(artifact=artifact), TemporaryDirectory() as root:
+                cli(root, fake_codex())
+                if artifact == "sidecar":
+                    card_path(root).with_suffix(".approval.json").write_text("{}")
+                elif artifact == "signature":
+                    card_path(root).write_text(
+                        card_path(root).read_text().replace('reviewed_by: ""', 'reviewed_by: "fake model"')
+                    )
+                else:
+                    notes_path(root).write_text("state: approved\n")
+                before = snapshot(root)
+                runner = Mock(side_effect=fake_codex())
+                with self.assertRaisesRegex(DraftSkipped, reason):
+                    draft_again(root, runner)
+                runner.assert_not_called()
+                self.assertEqual(snapshot(root), before)
+
+    def test_cli_preserves_legacy_card_without_attempt_record(self):
+        with TemporaryDirectory() as root:
+            cli(root, fake_codex())
+            (Path(root) / "drafts" / f"{STEM}.1.attempt.json").unlink()
+            before = snapshot(root)
+            runner = Mock(side_effect=fake_codex())
+            status, _, err = cli(root, runner)
+            self.assertEqual(status, 0)
+            self.assertIn("card already exists; skipped", err)
+            runner.assert_not_called()
+            self.assertEqual(snapshot(root), before)
 
     def test_the_cli_skips_ids_with_a_recorded_first_attempt(self):
         for name, first in (("drafted card", fake_codex()), ("no answer", fake_codex(""))):
