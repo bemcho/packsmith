@@ -154,7 +154,16 @@ To take the card up again, restore the `shortlist` value; the next run moves its
 
 Each card keeps its look-up and reviews in `<file>.evidence.json`, so a rerun repeats no check and adds no row to `reports/checks.tsv`. A run stops, and charges no card for it, when the check could not start (no cap, an exhausted budget, a missing tool, or a wrapper that failed without a report, such as a bad key file or a reached monthly limit), Crossref gave no usable answer, the recorded rewrite has no model run (`draft_runs` is 0), the first attempt was interrupted before its source was read, `packsmith check` gave no verdict, or a signed card no longer matches its approval. For the two draft cases the message names the attempt files to remove before the next run, and for a rewrite also `<file>.ron.2.bak`: if that backup is there, it is the first draft, so delete `<file>.ron` and rename the backup to it. A check refused before launch over a secret or an unreadable prompt does count against the card, and is logged with `check_called` `no` and cost `0`. So does a check that failed with a wrapper report, such as a revoked key or an account without credit (see `todo-issues.md`).
 
-`curate.py` holds the run, the live services and the command. Other scripts import the parts they share from four helpers that print nothing, never from the command: `one_rewrite.py` (the one-rewrite rule and each attempt's `checks.tsv` row), `approval.py` (stamping the look-up date, signing, the approval sidecar and `approval_matches`), `selection.py` (card profiles, each field's full pack and ratios, and `choose`) and `curation_files.py` (card folders, notes, `checks.tsv` rows and the evidence file).
+`curate.py` holds only what is special to the six tier-2 cards, and the command. The parts every curation command shares are in helpers that print nothing, and no script imports them from a command:
+
+- `one_rewrite.py`: the one-rewrite rule and each attempt's `checks.tsv` row;
+- `curation_run.py`: judging a card from its recorded draft, holding it in `pending/`, signing a set together, and the lock against a second run;
+- `workshop_services.py`: the live drafter, checkers and look-up, the `packsmith check` adapter and the common options;
+- `approval.py`: stamping the look-up date, signing, the approval sidecar and `approval_matches`;
+- `selection.py`: card profiles, each field's full pack and ratios, and `choose`;
+- `curation_files.py`: card folders, notes, `checks.tsv` and the evidence file.
+
+`draft.py` records every attempt. A `CardForm` holds what differs between kinds of cards: the prompt, the source, the answer's shape and the card text.
 
 ### 14. Draft and check the five Primers
 

@@ -1,6 +1,7 @@
 """Draft real-science card proposals and preserve each attempt."""
 
 import argparse
+from collections.abc import Callable
 from contextlib import contextmanager, suppress
 import csv
 from dataclasses import asdict, dataclass
@@ -390,9 +391,9 @@ def rewrite_section(findings):
             + json.dumps(list(findings), ensure_ascii=False) + "\n")
 
 
-def compose_prompt(bundle, findings=()):
+def compose_prompt(bundle, findings=(), prompt_path=PROMPT_PATH):
     facts = {key: value for key, value in bundle.metadata.items() if key != "abstract"}
-    return (PROMPT_PATH.read_text(encoding="utf-8") + rewrite_section(findings)
+    return (prompt_path.read_text(encoding="utf-8") + rewrite_section(findings)
             + "\n### Read-only facts\n\n"
             + json.dumps(facts, ensure_ascii=False) + "\n\n### Licensed source bundle\n\n"
             + bundle.canonical_json() + "\n")
@@ -747,8 +748,9 @@ def note_entry(number, today, mode, answer=None, error=None):
         lines.append(error)
     else:
         for letter in "bcde":
-            lines.extend(("", f"### Part {letter.upper()}", "",
-                          json.dumps(answer[f"part_{letter}"], ensure_ascii=False, indent=2)))
+            if f"part_{letter}" in answer:
+                lines.extend(("", f"### Part {letter.upper()}", "",
+                              json.dumps(answer[f"part_{letter}"], ensure_ascii=False, indent=2)))
     return "\n".join(lines) + "\n"
 
 
@@ -767,7 +769,29 @@ def refusal(answer):
     return None
 
 
-def evaluate(candidate, bundle, result, today):
+def cached_paper_bundle(candidate, config, root):
+    return source_bundle(candidate, config, root / "papers")
+
+
+def no_findings(candidate, answer, bundle):
+    return ()
+
+
+@dataclass(frozen=True)
+class CardForm:
+    """What differs between kinds of cards; the attempt rules and the secret checks are the same for all."""
+    prompt_path: Path
+    validate: Callable  # (candidate, card_id): refuses an unusable row
+    source: Callable    # (candidate, config, root) -> SourceBundle
+    parse: Callable     # (response text, card_id) -> answer
+    render: Callable    # (candidate, answer, model, today, bundle=) -> card text
+    findings: Callable = no_findings  # (candidate, answer, bundle) -> what the script finds wrong itself
+
+
+ARXIV_CARD = CardForm(PROMPT_PATH, validate_candidate, cached_paper_bundle, parse_answer, skeleton)
+
+
+def evaluate(candidate, bundle, result, today, form=ARXIV_CARD):
     if result.error or result.response is None:
         return None, None, f"discarded: no answer ({result.error or 'empty result'})"
     try:
@@ -778,8 +802,8 @@ def evaluate(candidate, bundle, result, today):
         reason = refusal(decoded)
         if reason:
             return None, None, f"discarded: refused ({reason})"
-        answer = parse_answer(result.response, candidate["id"])
-        card = skeleton(candidate, answer, result.model, today, bundle=bundle)
+        answer = form.parse(result.response, candidate["id"])
+        card = form.render(candidate, answer, result.model, today, bundle=bundle)
         card.encode("utf-8")
         json.dumps(answer, ensure_ascii=False).encode("utf-8")
         return answer, card, None
@@ -795,9 +819,9 @@ class DraftSkipped(ValueError):
     """This card already has the evidence the requested draft would replace."""
 
 
-def prepared_bundle(candidate, config, root):
+def prepared_bundle(candidate, config, root, form=ARXIV_CARD):
     """The candidate's source bundle, saved under source-bundles/ once it is shown secret-free."""
-    bundle = source_bundle(candidate, config, root / "papers")
+    bundle = form.source(candidate, config, root)
     if contains_secret(bundle.canonical_json(), secrets(config)):
         raise SourceRefused("source bundle contains a secret")
     save_bundle(root / "source-bundles", bundle)
@@ -830,7 +854,8 @@ def prior_card_directory(root, stem, rewrite):
     return existing
 
 
-def run_attempt(card_id, candidates, root, drafts, config, today, *, rewrite=False, findings=()):
+def run_attempt(card_id, candidates, root, drafts, config, today, *, rewrite=False, findings=(),
+                form=ARXIV_CARD):
     """Record a first draft, or one explicitly requested curation rewrite told its `findings`."""
     if findings and not rewrite:
         raise ValueError("only a rewrite may be told findings")
@@ -838,12 +863,12 @@ def run_attempt(card_id, candidates, root, drafts, config, today, *, rewrite=Fal
     lock = os.open(drafts, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return record_attempt(card_id, candidates, root, drafts, config, today, rewrite, findings)
+        return record_attempt(card_id, candidates, root, drafts, config, today, rewrite, findings, form)
     finally:
         os.close(lock)
 
 
-def record_attempt(card_id, candidates, root, drafts, config, today, rewrite, findings):
+def record_attempt(card_id, candidates, root, drafts, config, today, rewrite, findings, form):
     stem = card_stem(card_id)
     number = next_attempt_number(drafts, card_id)
     if not rewrite and number != 1:
@@ -863,10 +888,10 @@ def record_attempt(card_id, candidates, root, drafts, config, today, rewrite, fi
             if existing is not None and candidate_cards != existing:
                 raise ValueError("candidate field differs from prior draft")
             cards = candidate_cards
-        validate_candidate(candidate, card_id)
-        bundle = prepared_bundle(candidate, config, root)
+        form.validate(candidate, card_id)
+        bundle = prepared_bundle(candidate, config, root, form)
         attempt.bundle_digest = bundle.digest
-        result = send(config, compose_prompt(bundle, findings))
+        result = send(config, compose_prompt(bundle, findings, form.prompt_path))
         attempt.draft_runs = int(result.called)
         attempt.model = result.model
         if result.response is not None:
@@ -874,7 +899,7 @@ def record_attempt(card_id, candidates, root, drafts, config, today, rewrite, fi
             with response.open("x", encoding="utf-8", newline="") as stream:
                 stream.write(result.response)
             attempt.response_path = str(response.relative_to(root))
-        answer, card, attempt.error = evaluate(candidate, bundle, result, today)
+        answer, card, attempt.error = evaluate(candidate, bundle, result, today, form)
     except SourceRefused as refused:
         attempt.error = f"discarded: {refused}"
     except (OSError, ValueError, csv.Error):

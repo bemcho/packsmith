@@ -10,61 +10,21 @@ Every review is recorded beside its card, so a rerun repeats no call.
 """
 
 import argparse
-from collections.abc import Callable
-from contextlib import contextmanager
-import csv
 from dataclasses import dataclass, replace
-import fcntl
-from functools import cached_property
-import json
-import os
 from pathlib import Path
-import re
-import shutil
-import subprocess
 import sys
-from tempfile import TemporaryDirectory
-import time
-import tomllib
 
-from approval import (
-    approval_document, approval_matches, passed_finding, require_approval, script_findings, sign_card,
-    signing_finding, stored_check, with_lookup_date,
-)
-from attempts import attempt_file, first_attempt_recorded
-from check import (
-    WORKSHOP_FAULTS, CheckFailed, check_card, check_settings, read_card, single_line_value,
-)
-from curation_files import (
-    DISCARD, PASS, SURPLUS, CheckLog, Dossier, Notes, Shelf, read_text, write_json,
-)
-from draft import (
-    FIELDS, RUNTIME_VARS, DraftAttempt, backend_error, contains_secret, parse_answer, run_attempt, secrets,
-    skeleton,
-)
+from approval import passed_finding, script_findings
+from attempts import first_attempt_recorded
+from curation_files import PASS, SURPLUS, Shelf, read_text
+from curation_run import CurationRun, only_run
+from draft import ARXIV_CARD, FIELDS
 from harvest import csv_list
-from one_rewrite import (
-    CheckUnavailable, CurateOutcome, CurationError, MechanicalCheckUnavailable, curate,
-)
-from retraction import retraction
+from one_rewrite import CurateOutcome
 from selection import SELECTED_TIER, choose, count_for_tag, full_pack, ratios, read_profile
 from shortlist import positive_int, rank_key, read_candidates
-from sources import (
-    SourceClient, atomic_write, load_bundle, lookup_date, request_delay, source_bundle, urlopen_fetch,
-)
-
-
-ROOT = Path(__file__).resolve().parent
-MECHANICAL_TIMEOUT_S = 1800  # `cargo run` may first have to build the checker
-CARGO_VARS = ("CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CARGO_TARGET_DIR", "TMPDIR")
-
-# Safe, fixed texts that replace or describe what must not be copied.
-WITHHELD_FINDING = "finding withheld: it contains credential-shaped text"
-WITHHELD_CHECK = "check result withheld: it contains credential-shaped text"
-DRAFT_DRIFT = "the card file differs from its recorded draft and source record"
-
-# As `draft.skeleton` writes it.
-LICENCE_SEEN_LINE = re.compile(r'^ +licence_seen_on: "([0-9-]{10})",$', re.M)
+from sources import lookup_date
+from workshop_services import RUN_STOPPED, add_workshop_options, card_services, live_settings, read_config
 
 
 # --- The run over one field.
@@ -72,131 +32,6 @@ LICENCE_SEEN_LINE = re.compile(r'^ +licence_seen_on: "([0-9-]{10})",$', re.M)
 def selection_finding(selected, field):
     return passed_finding(24, f"{field} tier {SELECTED_TIER} with this selection: "
                               + "; ".join(map(str, ratios(selected, field))) + ".")
-
-
-@dataclass(frozen=True)
-class Services:
-    """Everything that starts a tool, a model or a request; tests replace all four."""
-    rewrite: Callable      # (card_id, findings): records attempt 2
-    packsmith_check: Callable  # (card_path) -> findings
-    check_card: Callable   # (card_path, bundle, attempt number) -> CheckResult
-    look_up: Callable      # (candidate) -> RetractionResult
-
-
-@dataclass(frozen=True)
-class RecordedDraft:
-    """A card's recorded answer and source, from which the script can render the card again."""
-    candidate: dict
-    attempt: DraftAttempt
-    bundle: object
-    answer_path: Path
-
-    def drift(self):
-        """A finding when the card is not exactly its recorded draft: cards are never repaired by hand."""
-        text = read_text(Path(self.attempt.card_path))
-        answer = parse_answer(read_text(self.answer_path), self.attempt.card_id)
-        seen_on = single_line_value(LICENCE_SEEN_LINE, text, "licence_seen_on")
-        looked_up_on = read_card(text.encode("utf-8")).retraction_checked_on
-        rendered = skeleton(self.candidate, answer, self.attempt.model, seen_on, bundle=self.bundle)
-        return () if text == with_lookup_date(rendered, looked_up_on) else (DRAFT_DRIFT,)
-
-
-@dataclass(frozen=True)
-class SignedCard:
-    """A card's signed bytes and the approval that proves them, before either is written."""
-    data: bytes
-    approval: dict
-
-
-class CardDesk:
-    """The collaborators `curate` needs for one card, answered from its dossier where recorded."""
-
-    def __init__(self, run, candidate, folder):
-        self.run = run
-        self.candidate = candidate
-        self.card_id = candidate["id"]
-        self.card_path = run.shelf.path(self.card_id, folder, ".ron")
-        self.notes = Notes(run.shelf.path(self.card_id, folder, ".notes.md"))
-        self.dossier = Dossier(run.shelf.path(self.card_id, folder, ".evidence.json"), self.card_id)
-
-    def curate(self):
-        return curate(self.candidate, self.attempt(1), self.rewrite, self.mechanical_findings,
-                      self.independent_check, self.look_up, self.record)
-
-    def attempt(self, number):
-        path = attempt_file(self.run.drafts, self.card_id, number)
-        try:
-            attempt = DraftAttempt(**json.loads(path.read_bytes()))
-        except (TypeError, ValueError) as error:
-            raise CurationError(f"{path.name}: not an attempt record") from error
-        return replace(attempt, card_path=str(self.card_path)) if attempt.card_path else attempt
-
-    @cached_property
-    def bundle(self):
-        return load_bundle(self.run.root / "source-bundles", self.attempt(1).bundle_digest)
-
-    def rewrite(self, findings):
-        """Attempt 2; one already recorded (an interrupted run) is used and not drafted again."""
-        if not attempt_file(self.run.drafts, self.card_id, 2).exists():
-            current = source_bundle(self.candidate, self.run.draft_config, self.run.root / "papers")
-            if current.digest != self.bundle.digest:
-                raise CurationError(f"{self.card_id}: the source changed since the first attempt")
-            self.run.services.rewrite(self.card_id, findings)
-        return self.attempt(2)
-
-    def mechanical_findings(self, attempt):
-        if recorded := self.dossier.review(attempt.attempt):
-            return () if recorded["mechanical_pass"] else tuple(recorded["findings"])
-        draft = RecordedDraft(self.candidate, attempt, self.bundle, self.run.root / attempt.response_path)
-        findings = draft.drift() or self.run.services.packsmith_check(self.card_path)
-        return tuple(WITHHELD_FINDING if contains_secret(finding, self.run.sensitive) else finding
-                     for finding in findings)
-
-    def independent_check(self, attempt):
-        if recorded := self.dossier.review(attempt.attempt):
-            return stored_check(recorded["check_result"])
-        result = self.run.services.check_card(self.card_path, self.bundle, attempt.attempt)
-        if result.error in WORKSHOP_FAULTS:
-            raise CheckUnavailable(f"{self.card_id}: {result.error}")
-        return secret_free(result, self.run.sensitive)
-
-    def look_up(self, candidate):
-        return self.dossier.lookup() or self.run.services.look_up(candidate)
-
-    def record(self, review, lookup):
-        """Evidence first, then the log and the notes, each written once however often this runs."""
-        self.dossier.add(review, lookup)
-        self.run.log.record(review.log_row())
-        self.notes.add_once(f"check {review.attempt.attempt}", self.run.today(),
-                            [f"outcome: {review.outcome}", *review.findings])
-
-    def sign(self, outcome, selected):
-        """The signed card with its proof, or an error; nothing is written."""
-        unsigned = self.card_path.read_bytes()
-        check = outcome.check_result
-        others = [*script_findings(self.bundle), selection_finding(selected, self.run.field),
-                  signing_finding(check)]
-        approval = approval_document(unsigned, outcome.attempts[-1].model, check, self.dossier.lookup(), others)
-        signed = SignedCard(sign_card(unsigned, check.model, check.date), approval)
-        require_approval(signed.data, signed.approval)
-        return signed
-
-    def approve(self, outcome, signed):
-        """Write the proof, the signature and the state, then move the card where `build` reads it."""
-        write_json(self.card_path.with_suffix(".approval.json"), signed.approval)
-        atomic_write(self.card_path, signed.data.decode("utf-8"))
-        self.notes.set_state("approved")
-        self.run.shelf.gather(self.card_id, Shelf.ACTIVE)
-        active = self.run.shelf.path(self.card_id, Shelf.ACTIVE, ".ron")
-        return replace(outcome, card_path=str(active), approval=str(active.with_suffix(".approval.json")))
-
-
-def secret_free(result, sensitive):
-    """The result, or a failed one without its texts when any of them looks like a credential."""
-    if not contains_secret(json.dumps(result.to_dict(), ensure_ascii=False), sensitive):
-        return result
-    return replace(result, passed=False, model=None, date=None, sentence_findings=(),
-                   checklist_findings=(), error=WITHHELD_CHECK)
 
 
 @dataclass(frozen=True)
@@ -217,31 +52,19 @@ class Tally:
         return f"curate: {self.approved} approved, {sum(self.short.values())} short"
 
 
-class FieldRun:
+class FieldRun(CurationRun):
     """One curation run: judge the unfinished cards of the requested tags, then sign the full pack.
 
     The request only narrows which cards are judged. What is full is the field's own `FullPack`, and
     nothing is signed unless the request is for all of it.
     """
+    form = ARXIV_CARD
 
     def __init__(self, args, config, open_services, today):
-        self.root, self.field = args.root, args.field
         self.pack = full_pack(args.field)  # an unsupported field must not cost anything
+        super().__init__(args, args.field, config, open_services, today)
         self.tags = frozenset(args.tags)
         self.may_sign = self.pack.is_requested_by(args.tags, args.keep_per_tag)
-        self.candidates = args.candidates
-        self.draft_config = config_table(config, "draft")
-        self.drafts = args.root / "drafts"
-        self.sensitive = secrets(self.draft_config)
-        self.shelf = Shelf(args.root / "cards-src", args.field)
-        self.log = CheckLog(args.root / "reports/checks.tsv")
-        self.today = today
-        self._open_services = open_services
-
-    @cached_property
-    def services(self):
-        """Opened for the first unfinished card, so a finished run needs no login, key or tool."""
-        return self._open_services()
 
     def execute(self):
         existing = self.approved_profiles()
@@ -261,27 +84,16 @@ class FieldRun:
                      outcomes)
 
     def close(self, pool, selection, approved):
-        """Sign the chosen cards and archive the rest.
-
-        Every proof is made before the first is written, so one bad card leaves them all unsigned.
-        """
+        """Sign the chosen cards together, then archive the rest."""
         chosen = {card.card_id for card in selection.chosen}
-        signed = {desk.card_id: desk.sign(outcome, approved) for desk, outcome in pool if desk.card_id in chosen}
-        return tuple(desk.approve(outcome, signed[desk.card_id]) if desk.card_id in chosen
-                     else self.archive_surplus(outcome) for desk, outcome in pool)
+        kept = [(desk, outcome) for desk, outcome in pool if desk.card_id in chosen]
+        ratio_finding = selection_finding(approved, self.field)
+        signed = self.sign_together(kept, lambda desk: [*script_findings(desk.bundle), ratio_finding])
+        return signed + tuple(self.archive_surplus(outcome) for desk, outcome in pool
+                              if desk.card_id not in chosen)
 
     def approved_profiles(self):
-        """The signed cards of every field; one that no longer matches its proof stops the run."""
-        profiles = []
-        for field in FIELDS:
-            for card_path in sorted((self.root / "cards-src" / field).glob("*.ron")):
-                approval_path = card_path.with_suffix(".approval.json")
-                if not approval_path.exists():
-                    continue
-                if not approval_matches(card_path, approval_path):
-                    raise CurationError(f"{card_path.name}: the approval does not match the card")
-                profiles.append(read_profile(read_text(card_path)))
-        return profiles
+        return [read_profile(read_text(card_path)) for field in FIELDS for card_path in self.signed_cards(field)]
 
     def shortlisted_records(self):
         """The field's candidates shortlisted for a tag of its full pack, in ranked order."""
@@ -304,22 +116,6 @@ class FieldRun:
             if record["shortlist"] in self.tags and not first_attempt_recorded(self.drafts, record["id"]):
                 print(f"{record['id']}: no recorded first attempt; run draft.py first", file=sys.stderr)
 
-    def settle(self, candidate):
-        """(desk, outcome) for a card that passed and waits in `pending/`, else None."""
-        card_id = candidate["id"]
-        final = self.log.final_row(card_id)
-        if final is not None and final["outcome"] in (DISCARD, SURPLUS):
-            self.archive(card_id)
-            return None
-        if final is None:
-            self.shelf.gather(card_id, Shelf.ACTIVE)
-            if CardDesk(self, candidate, Shelf.ACTIVE).curate().state == DISCARD:
-                self.archive(card_id)
-                return None
-        self.shelf.gather(card_id, Shelf.PENDING)
-        desk = CardDesk(self, candidate, Shelf.PENDING)
-        return desk, desk.curate()  # replayed from the dossier: no call is made
-
     def archive_surplus(self, outcome):
         """A passing card with no place left still counts as a pass, so it is not a discard."""
         self.log.record({**self.log.final_row(outcome.card_id), "outcome": SURPLUS})
@@ -327,105 +123,11 @@ class FieldRun:
         return replace(outcome, state=SURPLUS, reason="the card passed and every place was taken",
                        card_path=str(self.shelf.path(outcome.card_id, Shelf.REJECTED, ".ron")))
 
-    def archive(self, card_id):
-        self.shelf.gather(card_id, Shelf.REJECTED)
-        notes = Notes(self.shelf.path(card_id, Shelf.REJECTED, ".notes.md"))
-        notes.set_state("rejected")
-        if self.log.final_row(card_id)["outcome"] == SURPLUS:
-            notes.add_once("selection", self.today(), ["surplus: the card passed and every place was taken"])
-
-
-# --- The live services.
-
-@dataclass(frozen=True)
-class PacksmithCheck:
-    """The game's own `packsmith check`, run on a copy of one card.
-
-    It runs inside the game checkout, whose `rust-toolchain.toml` rustup finds from there, so every
-    path it is given is absolute.
-    """
-    game: Path
-    field: str
-    candidates: Path
-    tables: Path
-    run: Callable = subprocess.run
-
-    def __call__(self, card_path):
-        with TemporaryDirectory() as directory:
-            cards = Path(directory) / "cards-src" / self.field
-            cards.mkdir(parents=True)
-            shutil.copyfile(card_path, cards / card_path.name)
-            return self.findings(cards.parent)
-
-    def argv(self, cards_src):
-        game, candidates, tables = (path.absolute() for path in (self.game, self.candidates, self.tables))
-        return ["cargo", "run", "--quiet", "--locked", "--message-format=short",
-                "--manifest-path", str(game / "Cargo.toml"), "-p", "af_packsmith", "--",
-                "check", str(cards_src.absolute()), "--candidates", str(candidates),
-                "--tables", str(tables), "--data", str(game / "data")]
-
-    def findings(self, cards_src):
-        env = {name: os.environ[name] for name in (*RUNTIME_VARS, *CARGO_VARS) if name in os.environ}
-        try:
-            completed = self.run(self.argv(cards_src), cwd=self.game, env=env, text=True,
-                                 capture_output=True, timeout=MECHANICAL_TIMEOUT_S)
-        except (OSError, UnicodeError, subprocess.TimeoutExpired) as error:
-            raise MechanicalCheckUnavailable("packsmith check could not run") from error
-        *lines, total = completed.stdout.splitlines() or [""]
-        if (completed.returncode, total, lines) == (0, "checked 1 cards: 1 pass, 0 fail", []):
-            return ()
-        if (completed.returncode, total) == (1, "checked 1 cards: 0 pass, 1 fail") and lines:
-            return tuple(lines)
-        raise MechanicalCheckUnavailable(
-            f"packsmith check gave no verdict (exit {completed.returncode}); run it by hand")
-
-
-def default_game():
-    return Path(os.environ.get("PACKSMITH_GAME") or ROOT.parent / "aetherfall")
-
-
-def config_table(config, name):
-    if not isinstance(config.get(name), dict):
-        raise CurationError(f"the configuration has no [{name}] table")
-    return config[name]
-
-
-def live_services(args, config):
-    """The real drafter, checkers and look-up, refused before any work when one is not configured."""
-    draft_config, check_config, harvest_config = (
-        config_table(config, name) for name in ("draft", "check", "harvest"))
-    if error := backend_error(draft_config, secrets(draft_config)):
-        raise CurationError(error)
-    check_settings(check_config)
-    if not (args.game / "Cargo.toml").is_file():
-        raise CurationError("--game names no Aetherfall checkout")
-    client = SourceClient(urlopen_fetch(harvest_config), time.sleep, request_delay(harvest_config))
-
-    def rewrite(card_id, findings):
-        run_attempt(card_id, args.candidates, args.root, args.root / "drafts", draft_config, lookup_date(),
-                    rewrite=True, findings=findings)
-
-    return Services(
-        rewrite=rewrite,
-        packsmith_check=PacksmithCheck(args.game, args.field, args.candidates, args.root / "tables"),
-        check_card=lambda card_path, bundle, attempt: check_card(card_path, bundle, check_config, attempt),
-        look_up=lambda candidate: retraction(candidate, client.get, lookup_date()))
-
 
 # --- The command.
 
-@contextmanager
-def only_run(cards_src):
-    """Two runs at once could pay for the same check twice."""
-    descriptor = os.open(cards_src, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as error:
-            raise CurationError("another curation run is active") from error
-        yield
-    finally:
-        os.close(descriptor)
+def live_services(args, config):
+    return card_services(args, args.field, ARXIV_CARD, live_settings(args.game, config))
 
 
 def parse_args(argv):
@@ -436,16 +138,8 @@ def parse_args(argv):
                         help="check the cards of these tags; only the field's full set can sign")
     parser.add_argument("--keep-per-tag", type=positive_int, default=2,
                         help="only the full pack's own number can sign (default: 2)")
-    parser.add_argument("--game", type=Path, default=default_game(),
-                        help="Aetherfall checkout (default: $PACKSMITH_GAME or ../aetherfall)")
-    parser.add_argument("--config", type=Path, default=Path("config.toml"))
-    parser.add_argument("--root", type=Path, default=Path("."))
+    add_workshop_options(parser)
     return parser.parse_args(argv)
-
-
-def read_config(path):
-    with path.open("rb") as stream:
-        return tomllib.load(stream)
 
 
 def report_unsigned(tally, pack):
@@ -466,7 +160,7 @@ def curate_main(argv, config=None, open_services=None, today=lookup_date):
         run = FieldRun(args, config, open_services or (lambda: live_services(args, config)), today)
         with only_run(args.root / "cards-src"):
             tally = run.execute()
-    except (CurationError, CheckFailed, OSError, ValueError, KeyError, csv.Error) as error:
+    except RUN_STOPPED as error:
         print(f"curate: {error}", file=sys.stderr)
         return 2
     print(tally)

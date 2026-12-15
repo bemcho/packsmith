@@ -12,7 +12,8 @@ import unittest
 from unittest.mock import patch
 
 from check import Receipt, Verdict, build_result, read_card_file, summary, verdict_problems
-from curate import Services, curate_main
+from curate import curate_main
+from curation_run import Services
 from draft import DraftResult, read_candidate, run_attempt, skeleton
 from harvest import write_tsv
 from retraction import RetractionResult
