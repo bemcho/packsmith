@@ -4,8 +4,9 @@
 --keep-per-tag 2` takes every shortlisted card with a recorded first attempt through the retraction
 look-up, the mechanical check and the independent check. A failure that the source allows gets one
 rewrite. Passing cards wait unsigned in `cards-src/<FIELD>/pending/` until a combination inside the
-field's pack ratios fills every place; only then are its cards signed, all together. Every review is
-recorded beside its card, so a rerun repeats no call.
+field's pack ratios fills every place of its full pack; only then are its cards signed, all together.
+A command for fewer tags or cards than the full pack checks the cards of its tags and signs nothing.
+Every review is recorded beside its card, so a rerun repeats no call.
 """
 
 import argparse
@@ -46,7 +47,7 @@ from draft import (
 from harvest import csv_list
 import measures
 from retraction import retraction
-from selection import SELECTED_TIER, choose, count_for_tag, field_limits, ratios, read_profile
+from selection import SELECTED_TIER, choose, count_for_tag, full_pack, ratios, read_profile
 from shortlist import positive_int, rank_key, read_candidates
 from sources import (
     SourceClient, atomic_write, load_bundle, lookup_date, request_delay, source_bundle, urlopen_fetch,
@@ -209,7 +210,8 @@ def require_answered(card_id, lookup):
     """Crossref being out is no evidence against the source, so the card waits for the next run."""
     if lookup.unanswered:
         raise LookupUnavailable(
-            f"{card_id}: {lookup_reason(lookup)}; the card was not judged, run curate.py again later")
+            f"{card_id}: {lookup_reason(lookup)}; the card was not judged, run curate.py again later. "
+            "If Crossref never answers for it, README section 13 says how to set the card aside")
 
 
 def require_started(rewrite):
@@ -398,19 +400,33 @@ def secret_free(result, sensitive):
 @dataclass(frozen=True)
 class Tally:
     approved: int  # signed cards only: a passing card that waits in `pending/` is not approved
-    short: dict[str, int]  # by tag, the places no passing card can fill yet
+    short: dict[str, int]  # by tag of the full pack, the places no passing card can fill yet
     outcomes: tuple[CurateOutcome, ...]  # the passing cards this run selected from
+
+    @property
+    def pending(self):
+        return sum(outcome.state == PASS and outcome.approval is None for outcome in self.outcomes)
+
+    @property
+    def is_short(self):
+        return any(self.short.values())
 
     def __str__(self):
         return f"curate: {self.approved} approved, {sum(self.short.values())} short"
 
 
 class FieldRun:
-    """One curation run: judge every unfinished card, then sign the combination that fills every place."""
+    """One curation run: judge the unfinished cards of the requested tags, then sign the full pack.
+
+    The request only narrows which cards are judged. What is full is the field's own `FullPack`, and
+    nothing is signed unless the request is for all of it.
+    """
 
     def __init__(self, args, config, open_services, today):
         self.root, self.field = args.root, args.field
-        self.tags, self.keep_per_tag = tuple(dict.fromkeys(args.tags)), args.keep_per_tag
+        self.pack = full_pack(args.field)  # an unsupported field must not cost anything
+        self.tags = frozenset(args.tags)
+        self.may_sign = self.pack.is_requested_by(args.tags, args.keep_per_tag)
         self.candidates = args.candidates
         self.draft_config = config_table(config, "draft")
         self.drafts = args.root / "drafts"
@@ -426,21 +442,20 @@ class FieldRun:
         return self._open_services()
 
     def execute(self):
-        field_limits(self.field)  # an unsupported field must not cost anything
         existing = self.approved_profiles()
         records = self.shortlisted_records()
         self.report_undrafted(records)
-        settled = (self.settle(record) for record in records if self.is_unfinished(record["id"]))
+        settled = (self.settle(record) for record in records if self.is_due(record))
         pool = [passed for passed in settled if passed is not None]
         profiles = [read_profile(read_text(desk.card_path)) for desk, _ in pool]
-        selection = choose(profiles, self.field, self.tags, self.keep_per_tag, existing)
-        if not selection.complete:
+        selection = choose(profiles, self.field, self.pack.tags, self.pack.cards_per_tag, existing)
+        if not (selection.complete and self.may_sign):
             return self.tally(existing, selection, tuple(outcome for _, outcome in pool))
         approved = [*existing, *selection.chosen]
         return self.tally(approved, selection, self.close(pool, selection, approved))
 
     def tally(self, approved, selection, outcomes):
-        return Tally(sum(count_for_tag(approved, self.field, tag) for tag in self.tags), selection.short,
+        return Tally(sum(count_for_tag(approved, self.field, tag) for tag in self.pack.tags), selection.short,
                      outcomes)
 
     def close(self, pool, selection, approved):
@@ -467,17 +482,24 @@ class FieldRun:
         return profiles
 
     def shortlisted_records(self):
-        """The field's candidates shortlisted for these tags, in ranked order."""
-        return sorted((record for record in read_candidates(self.candidates)
-                       if record["fields"] == self.field and record["shortlist"] in self.tags), key=rank_key)
+        """The field's candidates shortlisted for a tag of its full pack, in ranked order."""
+        shortlisted = (record for record in read_candidates(self.candidates)
+                       if record["fields"] == self.field and record["shortlist"] in self.pack.tags)
+        return sorted(shortlisted, key=rank_key)
 
-    def is_unfinished(self, card_id):
-        """True for a drafted card that is not signed."""
-        return first_attempt_recorded(self.drafts, card_id) and not self.shelf.holds_approval(card_id)
+    def is_due(self, record):
+        """True for a drafted, unsigned card of a requested tag, or of any tag once it is judged.
+
+        A judged card costs no call, and the selection needs every passing card of the field.
+        """
+        card_id = record["id"]
+        if not first_attempt_recorded(self.drafts, card_id) or self.shelf.holds_approval(card_id):
+            return False
+        return record["shortlist"] in self.tags or self.log.final_row(card_id) is not None
 
     def report_undrafted(self, records):
         for record in records:
-            if not first_attempt_recorded(self.drafts, record["id"]):
+            if record["shortlist"] in self.tags and not first_attempt_recorded(self.drafts, record["id"]):
                 print(f"{record['id']}: no recorded first attempt; run draft.py first", file=sys.stderr)
 
     def settle(self, candidate):
@@ -608,8 +630,10 @@ def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--candidates", type=Path, default=Path("candidates/pla.tsv"))
     parser.add_argument("--field", choices=FIELDS, required=True)
-    parser.add_argument("--tags", type=csv_list, required=True)
-    parser.add_argument("--keep-per-tag", type=positive_int, default=2)
+    parser.add_argument("--tags", type=csv_list, required=True,
+                        help="check the cards of these tags; only the field's full set can sign")
+    parser.add_argument("--keep-per-tag", type=positive_int, default=2,
+                        help="only the full pack's own number can sign (default: 2)")
     parser.add_argument("--game", type=Path, default=default_game(),
                         help="Aetherfall checkout (default: $PACKSMITH_GAME or ../aetherfall)")
     parser.add_argument("--config", type=Path, default=Path("config.toml"))
@@ -620,6 +644,17 @@ def parse_args(argv):
 def read_config(path):
     with path.open("rb") as stream:
         return tomllib.load(stream)
+
+
+def report_unsigned(tally, pack):
+    """Say on standard error why passing cards were left unsigned and what comes next."""
+    for tag, missing in tally.short.items():
+        if missing:
+            print(f"{tag}: {missing} short", file=sys.stderr)
+    print(f"{tally.pending} passing cards stay pending and unsigned", file=sys.stderr)
+    if not tally.is_short:
+        print(f"every place can be filled: run again with --tags {','.join(pack.tags)} "
+              f"--keep-per-tag {pack.cards_per_tag} to sign the full pack", file=sys.stderr)
 
 
 def curate_main(argv, config=None, open_services=None, today=lookup_date):
@@ -633,12 +668,9 @@ def curate_main(argv, config=None, open_services=None, today=lookup_date):
         print(f"curate: {error}", file=sys.stderr)
         return 2
     print(tally)
-    if not any(tally.short.values()):
+    if not tally.is_short and not tally.pending:
         return 0
-    for tag, missing in tally.short.items():
-        if missing:
-            print(f"{tag}: {missing} short", file=sys.stderr)
-    print(f"{len(tally.outcomes)} passing cards stay pending and unsigned", file=sys.stderr)
+    report_unsigned(tally, run.pack)
     return 1
 
 

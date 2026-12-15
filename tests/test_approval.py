@@ -5,7 +5,7 @@ import unittest
 
 from approval import approval_matches, sign_card, stamp_lookup_date
 from check import card_digest
-from tests.curation_support import CHECKED, LOOKED_UP, ROOT, CardCase, Workshop
+from tests.curation_support import CHECKED, LOOKED_UP, ROOT, CardCase, six_card_workshop
 
 
 class Signing(CardCase):
@@ -36,9 +36,8 @@ class Signing(CardCase):
 
 class ApprovalContract(unittest.TestCase):
     def setUp(self):
-        workshop = Workshop(self)
-        workshop.add(1, "weather")
-        workshop.run("--tags", "weather", "--keep-per-tag", "1")  # a full selection of one card
+        workshop = six_card_workshop(self)
+        workshop.run()
         self.card, self.sidecar = workshop.path(1, ".ron"), workshop.path(1, ".approval.json")
         self.approval = json.loads(self.sidecar.read_text(encoding="utf-8"))
 

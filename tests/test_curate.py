@@ -28,10 +28,11 @@ import measures
 from retraction import (
     FETCH_FAILED, INCOMPLETE, MALFORMED, NOT_HELD, OTHER_WORK, RetractionResult, retraction,
 )
+from selection import FullPack
 from sources import RETRIES, SourceClient, atomic_write
 from tests.curation_support import (
     CARD, CHECKED, CLEAN, COST, DRAFT_CONFIG, LOOKED_UP, ROOT, TAGS, CardCase, Workshop, answer_for,
-    base_candidate, check_result, load_fixture, unsigned_card_text,
+    base_candidate, check_result, load_fixture, six_card_workshop, unsigned_card_text,
 )
 from tests.test_check import Rig
 
@@ -256,14 +257,6 @@ class OneRewrite(CurateCase):
                          (LOOKED_UP, outcome.check_result.card_digest))
 
 
-def six_card_workshop(test):
-    workshop = Workshop(test)
-    for number, tag in enumerate(("weather", "weather", "climate", "climate", "giant-planets",
-                                  "giant-planets"), 1):
-        workshop.add(number, tag)
-    return workshop
-
-
 def short_workshop(test):
     """Five cards that pass, one giant-planets card short of a full selection."""
     workshop = Workshop(test)
@@ -368,6 +361,66 @@ class CommandLine(unittest.TestCase):
         self.assertEqual((workshop.cards(), workshop.cards("rejected")), (list("123457"), ["6"]))
         self.assertIn("arxiv:2401.00006\t1\tsurplus\tyes\t0.12\t1", workshop.log())
 
+    def test_a_run_for_the_short_tag_checks_its_cards_and_leaves_the_signing_to_the_full_command(self):
+        workshop = Workshop(self)
+        for number, tag in enumerate(("weather", "weather", "climate", "climate"), 1):
+            workshop.add(number, tag)
+        workshop.run()
+        short_tag = ("--tags", "giant-planets")
+        workshop.add(5, "giant-planets")
+        self.assertEqual(workshop.run(*short_tag), (
+            1, "curate: 0 approved, 1 short\n",
+            "giant-planets: 1 short\n5 passing cards stay pending and unsigned\n"))
+        self.assertIn(("check", "arxiv_2401.00005.ron", 1), workshop.calls)
+        self.assert_nothing_signed(workshop, "12345")
+        workshop.add(6, "giant-planets")
+        status, out, err = workshop.run(*short_tag)
+        self.assertEqual((status, out), (1, "curate: 0 approved, 0 short\n"))
+        self.assertIn("--tags weather,climate,giant-planets --keep-per-tag 2", err)
+        self.assertEqual({call[1] for call in workshop.calls}, {"arxiv:2401.00006", "arxiv_2401.00006.ron"})
+        self.assert_nothing_signed(workshop, "123456")
+        self.assertEqual(workshop.run(), (0, "curate: 6 approved, 0 short\n", ""))
+        self.assertEqual((workshop.calls, workshop.cards()), ([], list("123456")))
+        self.assertEqual(workshop.run(*short_tag), (0, "curate: 6 approved, 0 short\n", ""))
+
+    def test_one_place_for_one_tag_is_no_full_pack(self):
+        workshop = Workshop(self)
+        workshop.add(1, "weather")
+        status, out, err = workshop.run("--tags", "weather", "--keep-per-tag", "1")
+        self.assertEqual((status, out), (1, "curate: 0 approved, 5 short\n"))
+        self.assertIn("weather: 1 short\nclimate: 2 short\ngiant-planets: 2 short\n", err)
+        self.assert_nothing_signed(workshop, "1")
+
+    def test_only_the_packs_own_tags_and_number_sign_a_complete_pack(self):
+        workshop = six_card_workshop(self)
+        for narrower in (("--keep-per-tag", "1"), ("--tags", "weather,climate"), ("--keep-per-tag", "3")):
+            with self.subTest(narrower):
+                self.assertEqual(workshop.run(*narrower)[0], 1)
+                self.assertEqual(list(workshop.root.rglob("*.approval.json")), [])
+        self.assertEqual(workshop.run("--tags", "giant-planets,weather,climate")[:2],
+                         (0, "curate: 6 approved, 0 short\n"))
+
+    def test_a_narrower_run_leaves_the_undrafted_and_unchecked_cards_of_other_tags_alone(self):
+        workshop = six_card_workshop(self)
+        workshop.rows.append(dict(workshop.rows[0], id="arxiv:2401.00009", source_id="2401.00009"))
+        write_tsv(workshop.rows, workshop.candidates)
+        _, _, err = workshop.run("--tags", "climate")
+        self.assertEqual({call[1] for call in workshop.calls if call[0] == "look up"},
+                         {"arxiv:2401.00003", "arxiv:2401.00004"})
+        self.assertNotIn("00009", err)
+        self.assertEqual(workshop.cards("pending"), ["3", "4"])
+
+    def test_one_drafted_card_starts_a_live_run_with_the_full_command(self):
+        workshop = Workshop(self)
+        workshop.add(1, "weather")
+        workshop.rows.append(dict(workshop.rows[0], id="arxiv:2401.00002", source_id="2401.00002"))
+        write_tsv(workshop.rows, workshop.candidates)
+        status, out, err = workshop.run()
+        self.assertEqual((status, out), (1, "curate: 0 approved, 5 short\n"))
+        self.assertIn("arxiv:2401.00002: no recorded first attempt", err)
+        self.assertEqual([call[0] for call in workshop.calls], ["look up", "mechanical", "check"])
+        self.assert_nothing_signed(workshop, "1")
+
     def test_cards_that_break_the_pack_ratios_together_leave_the_round_short(self):
         workshop = Workshop(self)
         for number, tag, effect in ((1, "weather", "bench_day"), (2, "weather", "bench_day"),
@@ -395,6 +448,29 @@ class CommandLine(unittest.TestCase):
         workshop.lookups.clear()
         self.assertEqual(workshop.run()[:2], (0, "curate: 6 approved, 0 short\n"))
         self.assertNotIn(("look up", CARD), workshop.calls)
+
+    def test_a_card_crossref_never_answers_can_be_set_aside_and_taken_up_again(self):
+        """The steps README section 13 gives for it."""
+        workshop = six_card_workshop(self)
+        workshop.add(7, "weather")
+        workshop.lookups["arxiv:2401.00002"] = unanswered_lookup()
+        status, _, err = workshop.run()
+        self.assertEqual(status, 2)
+        self.assertIn("README", err)
+        workshop.rows[1]["shortlist"] = ""
+        write_tsv(workshop.rows, workshop.candidates)
+        rejected = workshop.root / "cards-src/PLA/rejected"  # in the repository it always exists
+        rejected.mkdir(exist_ok=True)
+        for path in rejected.parent.glob("arxiv_2401.00002.*"):
+            path.rename(rejected / path.name)
+        self.assertEqual(workshop.run()[:2], (0, "curate: 6 approved, 0 short\n"))
+        self.assertEqual((workshop.cards(), workshop.cards("rejected")), (list("134567"), ["2"]))
+        self.assertFalse(any("00002" in row for row in workshop.log()))
+        workshop.rows[1]["shortlist"] = "weather"
+        write_tsv(workshop.rows, workshop.candidates)
+        workshop.lookups.clear()
+        workshop.run()
+        self.assertIn(("check", "arxiv_2401.00002.ron", 1), workshop.calls)
 
     def test_the_rewrite_gets_the_findings_and_both_attempts_are_kept(self):
         workshop = six_card_workshop(self)
@@ -540,6 +616,7 @@ class CommandLine(unittest.TestCase):
 
     def test_a_run_stopped_at_any_file_move_is_finished_by_the_next(self):
         one_place = ("--tags", "weather", "--keep-per-tag", "1")
+        self.enterContext(patch.dict("selection.FULL_PACKS", PLA=FullPack(("weather",), 1)))
         replace_file = Path.replace
 
         def finished_after(stop_at):

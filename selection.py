@@ -10,6 +10,7 @@ import json
 import re
 
 from check import read_card, single_line_value
+from measures import SLICE_TAGS
 from shortlist import SLICE_TIER
 
 
@@ -72,6 +73,20 @@ FIELD_LIMITS = {"PLA": FieldLimits(bench_day_methods=2, people_uses_per_headroom
 
 
 @dataclass(frozen=True)
+class FullPack:
+    """The places a field must fill, all of them, before any of its cards is signed."""
+    tags: tuple[str, ...]
+    cards_per_tag: int
+
+    def is_requested_by(self, tags, keep_per_tag):
+        return set(tags) == set(self.tags) and keep_per_tag == self.cards_per_tag
+
+
+# The slice: two tier-2 cards for each of its tags (owner, 2026-12-15). M20 adds Engineering.
+FULL_PACKS = {"PLA": FullPack(SLICE_TAGS, cards_per_tag=2)}
+
+
+@dataclass(frozen=True)
 class Ratio:
     name: str
     count: int
@@ -111,6 +126,12 @@ def field_limits(field):
     if field not in FIELD_LIMITS:
         raise SelectionUnsupported(f"no selection limits for field {field} yet")
     return FIELD_LIMITS[field]
+
+
+def full_pack(field):
+    if field not in FULL_PACKS:
+        raise SelectionUnsupported(f"no full pack is defined for field {field} yet")
+    return FULL_PACKS[field]
 
 
 def ratios(cards, field):

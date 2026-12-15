@@ -148,3 +148,11 @@ class Workshop:
 
     def snapshot(self):
         return {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+
+
+def six_card_workshop(test):
+    workshop = Workshop(test)
+    for number, tag in enumerate(("weather", "weather", "climate", "climate", "giant-planets",
+                                  "giant-planets"), 1):
+        workshop.add(number, tag)
+    return workshop

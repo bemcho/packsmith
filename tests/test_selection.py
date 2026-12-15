@@ -2,7 +2,10 @@ from dataclasses import replace
 import unittest
 
 from approval import with_lookup_date
-from selection import CardProfile, SelectionError, SelectionUnsupported, choose, ratios, read_profile
+from selection import (
+    FIELD_LIMITS, FULL_PACKS, CardProfile, FullPack, SelectionError, SelectionUnsupported, choose, full_pack,
+    ratios, read_profile,
+)
 from tests.curation_support import CARD, LOOKED_UP, TAGS, unsigned_card_text
 
 
@@ -16,6 +19,23 @@ def profile(number, tag, *effects, field="PLA", tier=2):
 BENCH_DAY = ("Science", "BenchDayDiscount(fields: [PLA], tiers: [2, 3], percent: 15)")
 HEADROOM = ("People", "Headroom(20)")
 PER_MENDING = ("Planet", "RemainingPerMending(2)")
+
+
+class FullPacks(unittest.TestCase):
+    def test_the_planetary_pack_is_two_cards_for_each_of_three_tags(self):
+        self.assertEqual(full_pack("PLA"), FullPack(("weather", "climate", "giant-planets"), 2))
+
+    def test_every_field_with_a_pack_has_its_limits(self):
+        self.assertEqual(FULL_PACKS.keys(), FIELD_LIMITS.keys())
+        with self.assertRaisesRegex(SelectionUnsupported, "ENG"):
+            full_pack("ENG")
+
+    def test_only_exactly_the_packs_tags_and_number_are_the_pack(self):
+        pack = full_pack("PLA")
+        self.assertTrue(pack.is_requested_by(["climate", "weather", "giant-planets", "weather"], 2))
+        for tags, keep_per_tag in ((TAGS, 1), (TAGS, 3), (TAGS[:2], 2), ((*TAGS, "recovery"), 2)):
+            with self.subTest(tags=tags, keep_per_tag=keep_per_tag):
+                self.assertFalse(pack.is_requested_by(tags, keep_per_tag))
 
 
 class Choose(unittest.TestCase):
