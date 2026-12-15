@@ -1,6 +1,7 @@
 """Synthetic Wikidata replies, model answers and a temporary workshop for the Primer tests."""
 
 from contextlib import redirect_stderr, redirect_stdout
+from hashlib import sha256
 import io
 import json
 from pathlib import Path
@@ -13,9 +14,10 @@ from check import (
     PRIMER_INDEPENDENT_NOT_APPLICABLE, Receipt, Verdict, build_result, read_card_file, summary,
     verdict_problems,
 )
+from curation_files import write_json
 from draft import DraftResult, run_attempt
 from primer_card import PRIMER_CARD
-from primer_work import TOPICS, read_recorded_sources, read_works
+from primer_work import MIN_EXPLAINING_FACTS, TOPICS, read_recorded_sources, read_works
 from primers import PrimerServices, primers_main
 from retraction import item_retraction
 from sources import TransportFailed
@@ -28,6 +30,7 @@ PD_TEXT = (FIXTURES / "primer_pd.txt").read_text(encoding="utf-8")
 PD_TEXT_URL = "https://scans.example.test/tide-predicter.txt"
 TIDES, BELL, SPARE_BELL, THIN_BELL = "Q9000001", "Q9000002", "Q9000012", "Q9000022"
 DUST, GASES, LIGHTNING = "Q9000003", "Q9000004", "Q9000005"
+VERIFIED_TEXT = "verified public-domain text"  # as the choosing model is told
 PRIMER_DRAFT_CONFIG = dict(DRAFT_CONFIG, openai_data_use="licensed-material")
 
 
@@ -42,13 +45,15 @@ class FakeWeb:
         self.urls = []
         self.searches = {key: list(found) for key, found in WIKIDATA["searches"].items()}
         self.entities = json.loads(json.dumps(WIKIDATA["entities"]))
-        self.texts = {PD_TEXT_URL: PD_TEXT.encode("utf-8")}
+        self.texts = {PD_TEXT_URL: PD_TEXT.encode("utf-8")}  # bytes, or the error that its server gives
         self.down = lambda url: False
 
     def __call__(self, url):
         self.urls.append(url)
         if self.down(url):
             raise TransportFailed("connection refused")
+        if isinstance(self.texts.get(url), Exception):
+            raise self.texts[url]
         if url in self.texts:
             return self.texts[url]
         parts = urlsplit(url)
@@ -97,12 +102,14 @@ class PrimerWorkshop:
         (self.root / "cards-src").mkdir()
         (self.root / "candidates").mkdir()
         self.web = FakeWeb()
+        self.sources = SOURCES
         self.answers = {item: json.dumps(answer) for item, answer in ANSWERS.items()}
         self.rewrites = {}
-        self.choices = {}     # topic -> the ids the model chooses; by default all that it is offered
+        self.choices = {}     # topic -> the model's whole answer, in place of `judged_choice`
         self.failing = {}     # (item id, attempt) -> failing finding numbers
         self.mechanical = {}  # item id -> findings of each check in turn
         self.draft_result = None  # replaces every draft answer
+        self.rewrite_result = None  # replaces every rewrite's answer
         self.config = {"draft": dict(PRIMER_DRAFT_CONFIG)}
         self.calls, self.offers, self.prompts, self.checked = [], {}, {}, {}
         self.open_calls = 0
@@ -116,19 +123,27 @@ class PrimerWorkshop:
 
     def choose(self, prompt):
         topic = next(topic for topic in TOPICS if topic.question in prompt)
-        offered = [item for item in WIKIDATA["entities"] if f'"{item}"' in prompt]
+        offered = json.loads(prompt.partition("### Works\n\n")[2])
         self.calls.append(("choose", topic.primer_of))
-        self.offers[topic.primer_of] = offered
-        return self.choices.get(topic.primer_of) or json.dumps({"works": offered})
+        self.offers[topic.primer_of] = [work["id"] for work in offered]
+        return self.choices.get(topic.primer_of) or json.dumps({"works": self.judged_choice(offered)})
+
+    @staticmethod
+    def judged_choice(offered):
+        """The choice of a model that knows only what it is told: verified texts first, then works with enough facts."""
+        verified = [work["id"] for work in offered if work.get("evidence") == VERIFIED_TEXT]
+        return verified + [work["id"] for work in offered
+                           if work["id"] not in verified and len(work["facts"]) >= MIN_EXPLAINING_FACTS]
 
     def send(self, config, prompt, run=None):
         """Stands in for the drafting model at `draft.send`."""
-        item = next(item for item in ANSWERS if f"/wiki/{item}\"" in prompt)
+        item = next(item for item in self.answers if f"/wiki/{item}\"" in prompt)
         rewriting = "Findings on the earlier draft" in prompt
         self.calls.append(("rewrite" if rewriting else "draft", item))
         self.prompts.setdefault(item, []).append(prompt)
-        if self.draft_result is not None:
-            return self.draft_result
+        replaced = self.rewrite_result if rewriting else self.draft_result
+        if replaced is not None:
+            return replaced
         answer = self.rewrites.get(item, self.answers[item]) if rewriting else self.answers[item]
         return DraftResult(answer, "fake-sol-v1", called=True)
 
@@ -154,7 +169,7 @@ class PrimerWorkshop:
         return self.root / "candidates/primers.tsv"
 
     def argv(self):
-        return ["--candidates", str(self.candidates), "--root", str(self.root), "--sources", str(SOURCES)]
+        return ["--candidates", str(self.candidates), "--root", str(self.root), "--sources", str(self.sources)]
 
     def run(self):
         self.calls.clear()
@@ -164,10 +179,26 @@ class PrimerWorkshop:
             status = primers_main(self.argv(), self.config, self.services, lambda: DAY)
         return SimpleNamespace(status=status, stdout=out.getvalue(), stderr=err.getvalue())
 
-    def remove_first_attempt(self, item):
-        """What the messages about an attempt without a model run ask for."""
-        for path in (self.root / "drafts").glob(f"primer_{item}.1.*"):
+    def verify_text(self, item, text):
+        """Record a verified public-domain text for the item, as README section 14 says."""
+        records = json.loads(self.sources.read_text(encoding="utf-8"))
+        url = f"https://scans.example.test/{item}.txt"
+        records[item] = {"work": "A synthetic edition", "page_url": f"https://scans.example.test/{item}",
+                         "text_url": url, "licence": "PD-old", "basis": "Synthetic.", "verified_on": DAY,
+                         "text_sha256": sha256(text).hexdigest()}
+        self.sources = self.root / "primer_sources.json"
+        write_json(self.sources, records)
+        self.web.texts[url] = text
+
+    def remove_attempt(self, item, number=1):
+        """What the messages about an attempt that a service fault ended ask for."""
+        for path in (self.root / "drafts").glob(f"primer_{item}.{number}.*"):
             path.unlink()
+
+    def traces(self, item):
+        """Every file that holds something about the item."""
+        return [path for path, data in self.snapshot().items()
+                if item in path.name or (item.encode() in data and path.name != "primer_sources.json")]
 
     def model_calls(self, item):
         return [call[0] for call in self.calls if call[1] == item and call[0] != "mechanical"]

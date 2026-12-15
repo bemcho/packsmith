@@ -13,9 +13,8 @@ import logging
 import re
 from urllib.parse import urlsplit
 
-from draft import SourceRefused
 from retraction import is_date
-from sources import NotFound, RedirectRefused, SourceBundle
+from sources import NotFound, SourceBundle, SourceUnavailable
 from wikidata import WIKIDATA, item_page, items, listed_notices
 
 
@@ -38,22 +37,26 @@ class Topic:
 
 
 # The full set (M15 Task 14). No Primer is signed until each of these topics has a passing one.
+# A search must match every word, and an item's author is often only a statement that no search reads,
+# so each topic is also searched by a work's title alone.
 TOPICS = (
     Topic("PLA-1a", "The Count", "Kelvin's tide-predicting machine", "deep-survey",
-          ("tide predicter Thomson", "tide-predicting machine Kelvin")),
+          ("tide predicter Thomson", "tide-predicting machine Kelvin", "tide gauge tidal harmonic analyser")),
     Topic("PLA-1b", "Salvage Raising", "Halley's diving bell", "recovery",
-          ("art of living under water diving Halley", "diving bell Halley")),
+          ("art of living under water diving Halley", "diving bell Halley", "art of living under water")),
     Topic("PLA-1c", "Storm Sealing", "Aitken on dust in the air", "climate",
-          ("dust fogs clouds Aitken", "dust particles in the atmosphere Aitken")),
+          ("dust fogs clouds Aitken", "dust particles in the atmosphere Aitken", "on dust fogs and clouds")),
     Topic("PLA-2a", "Tide Harvest", "Dalton on mixed gases", "climate",
           ("mixed gases Dalton", "constitution of mixed gases")),
     Topic("PLA-2b", "Storm Hold", "Franklin's lightning rod", "weather",
-          ("experiments observations electricity Franklin", "lightning rod electric fluid Franklin")),
+          ("experiments observations electricity Franklin", "lightning rod electric fluid Franklin",
+           "experiments and observations on electricity")),
 )
 
 # Wikidata properties.
-TITLE, AUTHOR, AUTHOR_NAME, PUBLISHED, PUBLISHED_IN, DOI_PROPERTY, DIED = (
-    "P1476", "P50", "P2093", "P577", "P1433", "P356", "P570")
+TITLE, AUTHOR, AUTHOR_NAME, PUBLISHED, PUBLISHED_IN, PUBLISHER, DOI_PROPERTY, DIED = (
+    "P1476", "P50", "P2093", "P577", "P1433", "P123", "P356", "P570")
+VENUES = (PUBLISHED_IN, PUBLISHER)  # a book is published in nothing, so its publisher is its venue
 EXPLAINING = {"P921": "main subject", "P1269": "facet of", "P2283": "uses", "P366": "has use",
               "P828": "has cause", "P1542": "has effect"}
 
@@ -69,12 +72,16 @@ class UnusableWork(ValueError):
     """The item cannot be a Primer's work; the message is the reason."""
 
 
-class InsufficientEvidence(SourceRefused):
-    """The permitted evidence cannot support a truthful explanation, so nothing may be drafted."""
+class InsufficientEvidence(ValueError):
+    """The permitted evidence cannot support a truthful explanation yet, so nothing may be drafted."""
 
 
 class RecordedSourcesInvalid(ValueError):
     """The table of recorded sources is unusable; the message names the entry."""
+
+
+class VerifiedTextUnreadable(SourceUnavailable):
+    """The server did not give the verified text, which says nothing about the work."""
 
 
 class MaterialUnavailable(Exception):
@@ -157,7 +164,7 @@ def read_works(topic, item_ids, sources, fetch, today):
 
 
 def related_ids(found):
-    return [item_id for item in found for prop in (AUTHOR, PUBLISHED_IN, *EXPLAINING) for item_id in item.values(prop)]
+    return [item_id for item in found for prop in (AUTHOR, *VENUES, *EXPLAINING) for item_id in item.values(prop)]
 
 
 def read_work(topic, item, related, source, today):
@@ -165,7 +172,8 @@ def read_work(topic, item, related, source, today):
         raise UnusableWork("Wikidata lists a correction or retraction")
     year = min(item.values(PUBLISHED), default=None)
     title = next(iter(item.values(TITLE)), "")
-    venue = next((related[venue].label for venue in item.values(PUBLISHED_IN) if venue in related), "")
+    venue = next((related[venue].label for prop in VENUES for venue in item.values(prop)
+                  if venue in related and related[venue].label), "")
     if not title or year is None or not venue:
         raise UnusableWork("title, year or venue is missing")
     authors = ordered_authors(item, related)
@@ -201,10 +209,13 @@ def age_basis(published, authors, this_year):
 
 
 def explaining_facts(item, related):
-    """What the item states about its subject, as far as the subject is itself described."""
-    subjects = [(name, related[subject]) for prop, name in EXPLAINING.items()
-                for subject in item.values(prop) if subject in related]
-    return tuple(f"{name}: {subject.label} ({subject.description})" for name, subject in subjects
+    """What the item states about each of its subjects, as far as the subject is itself described."""
+    relations = {}  # a subject that the item states twice is still one fact
+    for prop, name in EXPLAINING.items():
+        for subject in item.values(prop):
+            relations.setdefault(subject, name)
+    described = [(name, related[subject]) for subject, name in relations.items() if subject in related]
+    return tuple(f"{name}: {subject.label} ({subject.description})" for name, subject in described
                  if subject.label and subject.description)
 
 
@@ -222,14 +233,32 @@ def work_row(work):
 
 # --- The evidence.
 
+@dataclass(frozen=True)
+class SupportedWork:
+    """A work that may be drafted, with the one bundle that its card will rest on."""
+    work: PrimerWork
+    bundle: SourceBundle
+
+
+def supported_works(works, fetch):
+    """The works whose evidence suffices. A thin one is logged only, so better evidence can still bring it back."""
+    supported = []
+    for work in works:
+        try:
+            supported.append(SupportedWork(work, primer_bundle(work, fetch)))
+        except InsufficientEvidence as reason:
+            LOG.info("%s: %s left out for now (%s)", work.topic.primer_of, work.item_id, reason)
+    return supported
+
+
 def primer_bundle(work, fetch):
     """The one bundle that both models see: verified public-domain text, else Wikidata's facts alone.
 
-    Raises `InsufficientEvidence` when neither can carry an explanation. An outage of the text's
-    server is neither: it passes through as the `SourceUnavailable` that `fetch` raised.
+    Raises `InsufficientEvidence` when neither can carry an explanation. A server that does not give
+    the verified text is neither: it raises `VerifiedTextUnreadable`.
     """
     try:
-        text = verified_text(work.source, fetch)
+        text = verified_text(work, fetch)
     except MaterialUnavailable as unavailable:
         return facts_bundle(work, str(unavailable))
     evidence = {**asdict(work.source), "age_basis": work.age_basis, "looked_up_on": work.looked_up_on}
@@ -238,19 +267,35 @@ def primer_bundle(work, fetch):
                         evidence, credited_facts(work), FACTS_LICENCE, text, None)
 
 
-def verified_text(source, fetch):
-    """The text at the recorded address, if it is still exactly the one that was verified."""
+def verified_text(work, fetch):
+    """The text at the recorded address, exactly as it was verified.
+
+    Any other reply may be a maintenance page, so only the server's own "not here" counts as no material.
+    """
+    source = work.source
     if source is None:
         raise MaterialUnavailable("no public-domain source is recorded")
     if source.verified_on is None:
         raise MaterialUnavailable("the recorded scan is not verified")
     try:
         raw = fetch(source.text_url)
-    except (NotFound, RedirectRefused) as gone:
+    except NotFound as gone:
         raise MaterialUnavailable("the verified text is no longer at its address") from gone
+    except SourceUnavailable as outage:
+        raise unreadable_text(work, str(outage)) from outage
     if sha256(raw).hexdigest() != source.text_sha256:
-        raise MaterialUnavailable("the text at the address differs from the verified text")
-    return raw.decode("utf-8")
+        raise unreadable_text(work, f"{source.text_url} gave another text than the verified one")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError as error:
+        raise RecordedSourcesInvalid(f"{work.item_id}: the text recorded for it is not UTF-8; verify and record "
+                                     "a UTF-8 text") from error
+
+
+def unreadable_text(work, reason):
+    return VerifiedTextUnreadable(
+        f"{work.card_id}: its verified text could not be read ({reason}); no work was judged. Run primers.py again "
+        "later, or verify and record the text again if it has moved or changed for good")
 
 
 def facts_bundle(work, fallback):

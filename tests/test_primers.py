@@ -1,38 +1,44 @@
 from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
-from hashlib import sha256
+from http.client import RemoteDisconnected
 import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 from tempfile import TemporaryDirectory
 import tomllib
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from approval import approval_matches
 from check import FINAL_FINDINGS, PRIMER_FINAL_NOT_APPLICABLE, card_digest, signed_card_digest
 from curation_files import write_json
 from curation_run import only_run
 from draft import DraftResult
-from primer_card import parse_primer_answer, primer_card, primer_findings
+from primer_card import mention_findings, parse_primer_answer, primer_card, primer_findings
 from primer_work import (
-    MIN_EXPLAINING_FACTS, TOPICS, InsufficientEvidence, RecordedSourcesInvalid, primer_bundle, read_recorded_sources,
-    read_works, work_row,
+    MIN_EXPLAINING_FACTS, TOPICS, InsufficientEvidence, RecordedSourcesInvalid, VerifiedTextUnreadable, primer_bundle,
+    read_recorded_sources, read_works, work_row,
 )
-from primers import ChoiceUnavailable, parse_choice, primers_main
+from primers import CHOICE_PROMPT_PATH, EVIDENCE_LABELS, ChoiceUnavailable, parse_choice, primers_main
 from selection import read_profile
-from sources import NotFound, SourceUnavailable, TransportFailed, load_bundle
+from sources import NotFound, RedirectRefused, SourceClient, TransportFailed, load_bundle
 from tests.curation_support import DAY, LOOKED_UP, ROOT, six_card_workshop
 from tests.primer_support import (
     ANSWERS, BELL, DUST, GASES, LIGHTNING, PD_TEXT, PD_TEXT_URL, SOURCES, SPARE_BELL, THIN_BELL, TIDES,
-    FakeWeb, PrimerWorkshop, fixture_work, topic_of,
+    VERIFIED_TEXT, FakeWeb, PrimerWorkshop, fixture_work, topic_of,
 )
 from workshop_services import PacksmithCheck, default_game
 
 FIVE = [TIDES, BELL, DUST, GASES, LIGHTNING]
 WORKS = dict(zip(("PLA-1a", "PLA-1b", "PLA-1c", "PLA-2a", "PLA-2b"), FIVE))
+DIVING_TEXT = (b"Synthetic. The work of bringing lost cargo up from the sea bed is hard. An open-bottomed chamber "
+               b"that carries people and trapped air under water makes it possible, with a container of fresh air "
+               b"lowered to people under water. The time spent below the surface without coming up then grows.")
+MAINTENANCE_PAGE = b"<html>Back in an hour.</html>"
 SENTINEL = "sentinel-primer-key/test+42"
 TASK_7_APPROVAL_KEYS = {
     "card_id", "rev", "card_digest", "signed_card_digest", "bundle_digest", "draft_model",
@@ -83,28 +89,49 @@ class Evidence(unittest.TestCase):
             primer_bundle(work, web)
         self.assertEqual(web.urls, [])
 
-    def test_text_that_is_not_the_verified_text_is_not_used(self):
-        facts = fake_work("facts_only")
-        verified = fake_work("verified_pd").source
-
+    def test_a_text_that_is_gone_leaves_the_facts(self):
         def gone(url):
             raise NotFound("HTTP 404")
 
-        for name, fetch, reason in (("changed", lambda url: b"Another text.", "differs"), ("gone", gone, "address")):
-            with self.subTest(name):
-                bundle = primer_bundle(replace(facts, source=verified), fetch)
-                self.assertEqual(bundle.mode, "facts-only")
-                self.assertIn(reason, bundle.licence_evidence["fallback"])
-                self.assertNotIn("Another text", bundle.canonical_json())
-                with self.assertRaises(InsufficientEvidence):
-                    primer_bundle(fake_work("verified_pd"), fetch)
+        work = replace(fake_work("facts_only"), source=fake_work("verified_pd").source)
+        bundle = primer_bundle(work, gone)
+        self.assertEqual(bundle.mode, "facts-only")
+        self.assertIn("address", bundle.licence_evidence["fallback"])
+        with self.assertRaises(InsufficientEvidence):
+            primer_bundle(fake_work("verified_pd"), gone)
 
-    def test_an_outage_is_not_missing_evidence(self):
-        def refused(url):
-            raise TransportFailed("connection refused")
+    def test_a_verified_text_that_its_server_does_not_give_is_an_outage_even_beside_enough_facts(self):
+        work = replace(fake_work("facts_only"), source=fake_work("verified_pd").source)
 
-        with self.assertRaises(SourceUnavailable):
-            primer_bundle(fake_work("verified_pd"), refused)
+        def refusing(error):
+            def fetch(url):
+                raise error
+            return fetch
+
+        def status(code):
+            return HTTPError(PD_TEXT_URL, code, "synthetic", {}, io.BytesIO())
+
+        for name, fetch in {"maintenance page": lambda url: MAINTENANCE_PAGE, "redirect": refusing(status(302)),
+                            "server error": refusing(status(503)), "timeout": refusing(TimeoutError("timed out")),
+                            "closed connection": refusing(RemoteDisconnected("closed"))}.items():
+            with self.subTest(name), self.assertRaisesRegex(VerifiedTextUnreadable, f"primer:{BELL}.*{PD_TEXT_URL}"):
+                primer_bundle(work, SourceClient(fetch, lambda seconds: None, 0).get)
+
+    def test_a_verified_text_that_is_not_utf8_names_its_entry(self):
+        workshop = PrimerWorkshop(self)
+        workshop.verify_text(TIDES, "Marées".encode("latin-1"))
+        out = workshop.run()
+        self.assertEqual((out.status, workshop.traces(TIDES)), (2, []))
+        self.assertRegex(out.stderr, f"{TIDES}.*not UTF-8")
+
+    def test_a_subject_stated_twice_is_one_fact(self):
+        web = FakeWeb()
+        claims = web.entities[BELL]["claims"]
+        claims["P1269"] = claims["P921"]  # "facet of" repeats the main subject
+        work = fake_work("facts_only", web)
+        self.assertEqual(len(work.facts), MIN_EXPLAINING_FACTS - 1)
+        with self.assertRaises(InsufficientEvidence):
+            primer_bundle(work, web)
 
     def test_a_half_recorded_verification_is_refused(self):
         rows = json.loads(SOURCES.read_text(encoding="utf-8"))
@@ -159,6 +186,17 @@ class Works(unittest.TestCase):
                 web = FakeWeb()
                 del web.entities[BELL]["claims"][missing]
                 self.assertEqual(self.ids_read(BELL, web=web), [])
+
+    def test_a_book_has_its_publisher_for_a_venue(self):
+        self.assertEqual(fixture_work("PLA-2b", LIGHTNING).venue, "Edward Cave")
+        web = FakeWeb()
+        web.entities[BELL]["claims"]["P123"] = web.entities[LIGHTNING]["claims"]["P123"]
+        self.assertEqual(fake_work("facts_only", web).venue, "Philosophical Transactions")  # a journal comes first
+
+    def test_every_topic_has_a_search_that_needs_no_author(self):
+        for topic in TOPICS:
+            self.assertTrue(any(not re.search("Thomson|Kelvin|Halley|Aitken|Dalton|Franklin", words)
+                                for words in topic.searches), topic.primer_of)
 
     def test_a_co_author_known_only_by_name_is_never_dropped(self):
         web = FakeWeb()
@@ -250,6 +288,15 @@ class CardText(unittest.TestCase):
                          ["invented fact: the number 1691 is not in the evidence",
                           "invented fact: the number 3 is not in the evidence"])
 
+    def test_a_number_in_words_is_checked_too(self):
+        self.change("found", "Weighted barrels", "For three hours, hundreds of weighted barrels")
+        self.assertEqual([finding for finding in self.findings() if "number" in finding],
+                         ["invented fact: the number three is not in the evidence",
+                          "invented fact: the number hundred is not in the evidence"])
+        self.setUp()
+        self.change("found", "Weighted barrels", "With one aim, weighted barrels")
+        self.assertEqual(self.findings(), ())
+
     def test_a_year_from_the_record_is_not_invented(self):
         self.change("matters", "That lets", "As written in 1716, that lets")
         self.assertEqual(self.findings(), ())
@@ -258,16 +305,25 @@ class CardText(unittest.TestCase):
         self.answer["part_b"][1]["quote"] = "Halley walked on the sea bed for an hour"
         self.assertRegex(self.findings()[0], "quote for .*An open-bottomed chamber.* is not in the evidence")
 
+    def test_a_quote_is_at_least_three_whole_words(self):
+        for quote in ("", "a", "fresh air", "ontainer of fresh air"):
+            with self.subTest(quote):
+                self.answer["part_b"][2]["quote"] = quote
+                self.assertRegex(self.findings()[0], "quote for .* 3 or more whole words")
+        self.answer["part_b"][2]["quote"] = "container of fresh"
+        self.assertEqual(self.findings(), ())
+
     def test_a_sentence_without_an_evidence_row_is_found(self):
         self.answer["part_a"]["matters"] += " Whales were amazed."
         self.assertRegex(self.findings()[0], "no evidence row.*Whales were amazed")
 
     def test_the_founding_card_is_never_named(self):
-        for mention in ("Salvage Raising", "salvage raising", "PLA-1b", "Storm Hold"):
+        for mention in ("Salvage Raising", "PLA-1b", "Storm Hold"):
             with self.subTest(mention):
                 self.setUp()
                 self.change("matters", "That lets", f"Like {mention}, that lets")
-                self.assertTrue(any("Founding" in finding or "fictional" in finding for finding in self.findings()))
+                # The rewrite is told the finding alone, so it must quote the words.
+                self.assertRegex(self.findings()[0], f"(Founding card|fictional name).*'{mention}'")
         self.setUp()
         self.answer["part_d"]["name"] = "Salvage Raising"
         self.assertEqual(len(self.findings()), 1)
@@ -282,6 +338,11 @@ class CardText(unittest.TestCase):
     def test_ordinary_words_are_no_mention(self):
         self.change("matters", "That lets", "In still air, and by the count of barrels, that lets")
         self.assertEqual(self.findings(), ())
+        candidate = work_row(fake_work("verified_pd"))  # beside "The Count"
+        self.answer["part_a"]["matters"] = "The count of tides matters."
+        self.assertEqual(mention_findings(candidate, self.answer), [])
+        self.answer["part_a"]["matters"] = "The Count matters."
+        self.assertRegex(mention_findings(candidate, self.answer)[0], "'The Count'")
 
 
 class FivePrimers(unittest.TestCase):
@@ -386,17 +447,55 @@ class ChoosingWorks(unittest.TestCase):
         self.assertEqual((out.status, out.stdout, workshop.log()), (2, "", []))
         self.assertIn("PLA-1a", out.stderr)
 
-    def test_insufficient_evidence_makes_no_draft_call_and_the_next_work_is_tried(self):
+    def test_a_thin_work_is_left_out_with_its_reason_and_leaves_no_trace(self):
         workshop = PrimerWorkshop(self)
         workshop.web.searches["diving"] = [THIN_BELL, BELL]
-        workshop.choices["PLA-1b"] = json.dumps({"works": [THIN_BELL, BELL]})
-        self.assertEqual(workshop.run().stdout, "primers: 5 approved, 0 short\n")
-        self.assertEqual(workshop.model_calls(THIN_BELL), [])
-        self.assertIn(f"primer:{THIN_BELL}\t1\tdiscard\tno\t0\t0", workshop.log())
-        notes = workshop.read(THIN_BELL, ".notes.md", "rejected")
-        self.assertTrue(notes.startswith("state: rejected\n"))
-        self.assertIn("insufficient evidence", notes)
+        with self.assertLogs("primer_work", "INFO") as logged:
+            self.assertEqual(workshop.run().stdout, "primers: 5 approved, 0 short\n")
+        self.assertEqual(workshop.offers["PLA-1b"], [BELL])
+        self.assertRegex("\n".join(logged.output), f"PLA-1b: {THIN_BELL} left out for now .insufficient evidence")
+        self.assertEqual((workshop.model_calls(THIN_BELL), workshop.traces(THIN_BELL)), ([], []))
         self.assertFalse(any("unverified-diving" in url for url in workshop.web.urls))
+
+    def test_a_thin_work_becomes_usable_once_its_text_is_verified(self):
+        workshop = PrimerWorkshop(self)
+        workshop.web.searches["diving"] = [THIN_BELL]
+        for _ in range(2):  # however often it was refused
+            out = workshop.run()
+            self.assertEqual((out.status, out.stdout), (1, "primers: 0 approved, 1 short\n"))
+            self.assertEqual(workshop.traces(THIN_BELL), [])
+        workshop.verify_text(THIN_BELL, DIVING_TEXT)
+        workshop.answers[THIN_BELL] = workshop.answers[BELL]
+        self.assertEqual(workshop.run().stdout, "primers: 5 approved, 0 short\n")
+        self.assertIn(THIN_BELL, workshop.cards())
+
+    def test_a_recorded_choice_whose_evidence_became_thin_is_not_discarded(self):
+        workshop = PrimerWorkshop(self)
+        workshop.draft_result = DraftResult(error="Codex or staging unavailable")
+        workshop.run()
+        workshop.remove_attempt(TIDES)
+        workshop.draft_result = None
+        workshop.web.texts[PD_TEXT_URL] = NotFound("HTTP 404")
+        out = workshop.run()
+        self.assertEqual((out.status, workshop.calls, workshop.log()), (2, [], []))
+        self.assertRegex(out.stderr, f"primer:{TIDES}.*remove its row from primers.tsv")
+
+    def test_the_model_is_told_which_works_have_verified_text(self):
+        """The fake model prefers a verified text, and knows of one only by its mark."""
+        workshop = PrimerWorkshop(self)
+        workshop.web.searches["diving"] = [BELL, THIN_BELL]
+        workshop.verify_text(THIN_BELL, DIVING_TEXT)
+        workshop.answers[THIN_BELL] = workshop.answers[BELL]
+        self.assertEqual(workshop.run().stdout, "primers: 5 approved, 0 short\n")
+        self.assertEqual(workshop.offers["PLA-1b"], [BELL, THIN_BELL])
+        self.assertIn(THIN_BELL, workshop.cards())
+        self.assertNotIn(BELL, workshop.cards())
+
+    def test_the_choice_prompt_explains_every_evidence_mark(self):
+        instructions = CHOICE_PROMPT_PATH.read_text(encoding="utf-8")
+        self.assertIn(VERIFIED_TEXT, EVIDENCE_LABELS.values())
+        for mark in EVIDENCE_LABELS.values():
+            self.assertIn(f"- `{mark}`: ", instructions)
 
     def test_a_topic_without_any_work_is_short(self):
         workshop = PrimerWorkshop(self)
@@ -540,6 +639,59 @@ class Stops(unittest.TestCase):
                 self.assertEqual(workshop.run().stdout, "primers: 5 approved, 0 short\n")
                 self.assertEqual(workshop.snapshot(), complete.snapshot())
 
+    def test_a_verified_text_out_of_reach_stops_without_a_discard_and_the_next_run_finishes(self):
+        for name, reply in {"maintenance page": MAINTENANCE_PAGE, "redirect": RedirectRefused("HTTP 302"),
+                            "server error or timeout": TransportFailed("HTTP 503")}.items():
+            with self.subTest(name):
+                workshop = PrimerWorkshop(self)
+                workshop.web.texts[PD_TEXT_URL] = reply
+                self.assert_stopped_then_finished(workshop, f"primer:{TIDES}", "no work was judged")
+                self.assertEqual((workshop.calls, workshop.log(), workshop.traces(TIDES)), ([], [], []))
+                workshop.web.texts[PD_TEXT_URL] = PD_TEXT.encode("utf-8")
+                self.assertEqual(workshop.run().stdout, "primers: 5 approved, 0 short\n")
+
+    def test_a_drafting_service_that_fails_costs_a_work_no_attempt(self):
+        for error in ("exit 1", "timeout", "HTTP 429"):
+            with self.subTest(error):
+                workshop = PrimerWorkshop(self)
+                workshop.draft_result = DraftResult(error=error, called=True)
+                for _ in range(2):  # a rerun without the repair is stopped again
+                    self.assert_stopped_then_finished(workshop, f"primer:{TIDES}", error, f"drafts/primer_{TIDES}.1.*")
+                    self.assertEqual(workshop.log(), [])
+                workshop.remove_attempt(TIDES)
+                workshop.draft_result = None
+                self.assertEqual(workshop.run().stdout, "primers: 5 approved, 0 short\n")
+                self.assertEqual(workshop.model_calls(TIDES), ["draft", "check"])
+
+    def test_a_drafting_service_that_fails_during_the_rewrite_leaves_the_rewrite_open(self):
+        workshop = PrimerWorkshop(self)
+        workshop.failing[BELL, 1] = (10,)
+        workshop.rewrite_result = DraftResult(error="exit 1", called=True)
+        for _ in range(2):
+            out = workshop.run()
+            self.assertEqual((out.status, workshop.cards("rejected")), (2, []))
+            self.assertIn(f"drafts/primer_{BELL}.2.*", out.stderr)
+            self.assertFalse(any("discard" in row for row in workshop.log()))
+        workshop.remove_attempt(BELL, 2)
+        workshop.rewrite_result = None
+        self.assertEqual(workshop.run().stdout, "primers: 5 approved, 0 short\n")
+        self.assertEqual(workshop.model_calls(BELL), ["rewrite", "check"])
+
+    def test_an_empty_answer_still_counts_against_the_work(self):
+        workshop = PrimerWorkshop(self)
+        workshop.draft_result = workshop.rewrite_result = DraftResult(error="empty result", called=True)
+        self.assertEqual(workshop.run().stdout, "primers: 0 approved, 5 short\n")
+        self.assertEqual(workshop.model_calls(TIDES), ["draft", "rewrite"])
+
+    def test_a_damaged_attempt_record_is_named(self):
+        for damaged in ('{"card_id": ', '{"unexpected": 1}', "[1]"):
+            with self.subTest(damaged):
+                workshop = PrimerWorkshop(self)
+                workshop.draft_result = DraftResult(error="exit 1", called=True)
+                workshop.run()
+                (workshop.root / f"drafts/primer_{TIDES}.1.attempt.json").write_text(damaged, encoding="utf-8")
+                self.assert_stopped_then_finished(workshop, f"primer_{TIDES}.1.attempt.json: not an attempt record")
+
     def test_a_crossref_outage_names_the_card_and_the_command(self):
         workshop = PrimerWorkshop(self)
         workshop.web.searches["diving"] = [SPARE_BELL]
@@ -568,7 +720,7 @@ class Stops(unittest.TestCase):
         with patch("draft.prepared_bundle", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             workshop.run()
         self.assert_stopped_then_finished(workshop, f"primer:{TIDES}", f"drafts/primer_{TIDES}.1.*", "primers.py")
-        workshop.remove_first_attempt(TIDES)
+        workshop.remove_attempt(TIDES)
         self.assertEqual(workshop.run().stdout, "primers: 5 approved, 0 short\n")
         self.assertEqual(workshop.model_calls(TIDES), ["draft", "check"])
 
@@ -600,7 +752,7 @@ class Stops(unittest.TestCase):
         workshop.draft_result = DraftResult(error="Codex or staging unavailable")
         for _ in range(2):  # a rerun without the repair is stopped again
             self.assert_stopped_then_finished(workshop, f"primer:{TIDES}", f"drafts/primer_{TIDES}.1.*")
-        workshop.remove_first_attempt(TIDES)
+        workshop.remove_attempt(TIDES)
         workshop.draft_result = None
         self.assertEqual(workshop.run().stdout, "primers: 5 approved, 0 short\n")
         self.assertEqual(workshop.calls.count(("choose", "PLA-1a")), 0)  # the recorded choice stands
@@ -609,7 +761,7 @@ class Stops(unittest.TestCase):
         workshop = PrimerWorkshop(self)
         workshop.draft_result = DraftResult(error="Codex or staging unavailable")
         workshop.run()
-        workshop.remove_first_attempt(TIDES)
+        workshop.remove_attempt(TIDES)
         workshop.draft_result = None
         del workshop.web.entities[TIDES]["claims"]["P577"]
         self.assert_stopped_then_finished(workshop, f"primer:{TIDES}", "primers.tsv")
@@ -632,14 +784,8 @@ class Stops(unittest.TestCase):
 
     def test_a_secret_in_a_source_is_neither_sent_nor_kept(self):
         workshop = PrimerWorkshop(self)
-        leaking = PD_TEXT + SENTINEL
-        sources = workshop.root / "sources.json"
-        rows = json.loads(SOURCES.read_text(encoding="utf-8"))
-        rows[TIDES]["text_sha256"] = sha256(leaking.encode()).hexdigest()
-        write_json(sources, rows)
-        workshop.web.texts[PD_TEXT_URL] = leaking.encode()
-        with (patch.dict(os.environ, {"PACKSMITH_TEST_API_KEY": SENTINEL}),
-              patch.object(workshop, "argv", lambda: [*PrimerWorkshop.argv(workshop), "--sources", str(sources)])):
+        workshop.verify_text(TIDES, (PD_TEXT + SENTINEL).encode())
+        with patch.dict(os.environ, {"PACKSMITH_TEST_API_KEY": SENTINEL}):
             out = workshop.run()
         self.assertEqual(out.stdout, "primers: 0 approved, 1 short\n")
         self.assertEqual(workshop.model_calls(TIDES), [])

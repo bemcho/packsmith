@@ -21,7 +21,7 @@ from approval import (
 from attempts import attempt_file
 from check import WORKSHOP_FAULTS, read_card, single_line_value
 from curation_files import DISCARD, SURPLUS, CheckLog, Dossier, Notes, Shelf, read_text, write_json
-from draft import CardForm, DraftAttempt, contains_secret, secrets
+from draft import CardForm, DraftAttempt, contains_secret, read_attempt, secrets
 from one_rewrite import CheckUnavailable, CurationError, curate
 from sources import atomic_write, load_bundle
 
@@ -99,11 +99,7 @@ class CardDesk:
                       self.independent_check, self.look_up, self.record)
 
     def attempt(self, number):
-        path = attempt_file(self.run.drafts, self.card_id, number)
-        try:
-            attempt = DraftAttempt(**json.loads(path.read_bytes()))
-        except (TypeError, ValueError) as error:
-            raise CurationError(f"{path.name}: not an attempt record") from error
+        attempt = read_attempt(self.run.drafts, self.card_id, number)
         return replace(attempt, card_path=str(self.card_path)) if attempt.card_path else attempt
 
     @cached_property
@@ -117,7 +113,9 @@ class CardDesk:
             if current.digest != self.bundle.digest:
                 raise CurationError(f"{self.card_id}: the source changed since the first attempt")
             self.run.services.rewrite(self.card_id, findings)
-        return self.attempt(2)
+        rewritten = self.attempt(2)
+        self.run.require_draft_service(rewritten)
+        return rewritten
 
     def mechanical_findings(self, attempt):
         if recorded := self.dossier.review(attempt.attempt):
@@ -195,6 +193,12 @@ class CurationRun:
     def services(self):
         """Opened for the first unfinished card, so a finished run needs no login, key or tool."""
         return self._open_services()
+
+    def require_draft_service(self, attempt):
+        """Stop when a failed drafting service must not count against the card.
+
+        It counts here: the plan gives a tier-2 card without an answer its one rewrite, then a discard.
+        """
 
     def signed_cards(self, field):
         """The signed cards of a field; one that no longer matches its proof stops the run."""

@@ -82,6 +82,9 @@ class DraftResult:
 
 
 INTERRUPTED = "interrupted attempt"  # on record from before the source is read until the attempt ends
+# As `evaluate` records a failed service: an exhausted quota, a lost login, the network or a timeout.
+SERVICE_FAILURE = re.compile(r"discarded: no answer \((?:exit -?[0-9]+|HTTP [0-9]+|timeout"
+                             r"|HTTP request or response failed|Codex or staging unavailable)\)")
 
 
 @dataclass
@@ -94,6 +97,23 @@ class DraftAttempt:
     model: str | None = None
     error: str | None = None
     draft_runs: int = 0
+
+    @property
+    def service_failed(self):
+        """The service was called and failed before it gave an answer that could be judged."""
+        return self.draft_runs > 0 and SERVICE_FAILURE.fullmatch(self.error or "") is not None
+
+
+class AttemptRecordInvalid(ValueError):
+    """An attempt file is not an attempt record; the message names the file."""
+
+
+def read_attempt(drafts, card_id, number):
+    path = attempt_file(drafts, card_id, number)
+    try:
+        return DraftAttempt(**json.loads(path.read_bytes()))
+    except (TypeError, ValueError) as error:
+        raise AttemptRecordInvalid(f"{path.name}: not an attempt record") from error
 
 
 def is_tmpfs(path):

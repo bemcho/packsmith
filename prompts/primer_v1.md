@@ -28,7 +28,8 @@ The read-only facts and the source bundle follow this prompt. They are all the e
 2. Say only what the evidence says. What you remember of the work, its author or its time is not evidence.
    With `facts-only` evidence, say what the named things are. Do not say that the author proved, measured
    or was the first to do something unless a fact states it.
-3. Every number you write, also one inside a term's meaning, must stand in the evidence in the same digits.
+3. Every number you write, also one inside a term's meaning, must stand in the evidence in the same form:
+   the same digits, or the same word ("two", "hundred").
 4. Keep the limits of the evidence: "suggests", "in one place", "as far as the records go".
 5. Write your own sentences. Do not copy the order or phrasing of the source.
 6. Write about the real work alone. Do not mention a game, a card, an invented place, people or craft,
@@ -43,7 +44,8 @@ The read-only facts and the source bundle follow this prompt. They are all the e
 Give one row for every sentence of `known`, `found` and `matters`.
 
 - `sentence`: the sentence exactly as you wrote it.
-- `quote`: the passage it rests on, copied exactly from the bundle's `text` or facts.
+- `quote`: the passage it rests on, at least three whole words, copied exactly from the bundle's `text` or
+  facts.
 - `place`: where the passage stands, such as "Text, sentence 3" or "Fact 2".
 
 ### JSON answer format

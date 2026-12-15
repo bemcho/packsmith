@@ -1,10 +1,11 @@
 """Draft one Primer for each of the five Planetary topics, check them, and sign all five together.
 
 `python3 primers.py` finds classic works for each topic in Wikidata and has the model choose among
-them; every fact of a card comes from the work's Wikidata item. A work is drafted only from verified
-public-domain text or from enough Wikidata facts, then goes through the retraction look-up, the
-mechanical check and the independent check, with one rewrite at most. Passing Primers wait unsigned in
-`cards-src/PLA/pending/` until all five topics have one; only then are they signed, all together.
+them; every fact of a card comes from the work's Wikidata item. A work is offered only with verified
+public-domain text or enough Wikidata facts. The chosen one is drafted, then goes through the
+retraction look-up, the mechanical check and the independent check, with one rewrite at most. Passing
+Primers wait unsigned in `cards-src/PLA/pending/` until all five topics have one; only then are they
+signed, all together.
 """
 
 import argparse
@@ -15,17 +16,17 @@ import logging
 from pathlib import Path
 import sys
 
-from attempts import attempt_file, card_stem, first_attempt_recorded
+from attempts import card_stem, first_attempt_recorded
 from check import read_card
 from curation_files import DISCARD, write_table
 from curation_run import CurationRun, Services, only_run
-from draft import DraftAttempt, data_use_confirmed, decode_answer, run_attempt
+from draft import data_use_confirmed, decode_answer, read_attempt, run_attempt
 import measures
 from one_rewrite import CurationError, DraftUnavailable
 from primer_card import PRIMER_CARD, primer_script_findings
 from primer_work import (
-    PRIMER_COLUMNS, PRIMER_FIELD, PUBLIC_DOMAIN, TOPICS, InsufficientEvidence, Topic, primer_bundle,
-    read_recorded_sources, read_works, work_row,
+    FACTS_ONLY, PRIMER_COLUMNS, PRIMER_FIELD, PUBLIC_DOMAIN, TOPICS, Topic, read_recorded_sources, read_works,
+    supported_works, work_row,
 )
 from retraction import item_retraction
 from shortlist import CodexModel, ModelUnavailable
@@ -36,6 +37,8 @@ from workshop_services import RUN_STOPPED, add_workshop_options, card_services, 
 
 ROOT = Path(__file__).resolve().parent
 CHOICE_PROMPT_PATH = ROOT / "prompts/primer_choice_v1.md"
+# What the choosing model is told of a work's evidence; its prompt explains both.
+EVIDENCE_LABELS = {PUBLIC_DOMAIN: "verified public-domain text", FACTS_ONLY: "Wikidata facts only"}
 
 
 class ChoiceUnavailable(CurationError):
@@ -48,9 +51,10 @@ class DataUseUnconfirmed(CurationError):
 
 # --- Choosing works, never facts.
 
-def choice_prompt(topic, works):
-    offered = [{"id": work.item_id, "title": work.title, "authors": list(work.authors), "year": work.year,
-                "facts": list(work.facts)} for work in works]
+def choice_prompt(topic, supported):
+    offered = [{"id": entry.work.item_id, "title": entry.work.title, "authors": list(entry.work.authors),
+                "year": entry.work.year, "evidence": EVIDENCE_LABELS[entry.bundle.mode],
+                "facts": list(entry.work.facts)} for entry in supported]
     return (CHOICE_PROMPT_PATH.read_text(encoding="utf-8") + f"\n### Topic\n\n{topic.question}\n\n### Works\n\n"
             + json.dumps(offered, ensure_ascii=False, indent=1) + "\n")
 
@@ -116,40 +120,42 @@ class PrimerRun(CurationRun):
         return {topics[card_id] for card_id in primer_ids}
 
     def fill(self, topic):
-        """(desk, outcome) of the topic's passing Primer, or None. A run pays for one work at most."""
-        for card_id in self.open_cards(topic):
-            passed = self.settle(self.row(card_id))
-            if passed is not None or self.first_attempt(card_id).draft_runs:
-                return passed
-        return None
+        """(desk, outcome) of the topic's passing Primer, or None. A run takes up one new work at most."""
+        self.archive_discarded(topic)
+        card_id = self.open_card(topic)
+        if card_id is not None:
+            self.resume_draft(topic, card_id)
+        elif chosen := self.chosen_works(topic):
+            card_id = chosen[0].work.card_id
+            self.draft(chosen[0])
+        else:
+            return None
+        return self.settle(self.row(card_id))
 
-    def open_cards(self, topic):
-        """The topic's drafted cards, each drafted only when the one before it has failed."""
-        recorded = [row for row in self.rows() if row["primer_of"] == topic.primer_of]
-        for row in recorded:
+    def archive_discarded(self, topic):
+        """Finish the moves that an interrupted run left."""
+        for row in self.topic_rows(topic):
             if self.is_discarded(row["id"]):
-                self.archive(row["id"])  # finishes an interrupted move
-            else:
-                self.require_draft(topic, row["source_id"])
-                yield row["id"]
-        for work in self.chosen_works(topic):
-            self.draft(work)
-            yield work.card_id
+                self.archive(row["id"])
+
+    def open_card(self, topic):
+        """The card of the topic's recorded work that is not discarded, or None."""
+        return next((row["id"] for row in self.topic_rows(topic) if not self.is_discarded(row["id"])), None)
 
     def is_discarded(self, card_id):
         final = self.log.final_row(card_id)
         return final is not None and final["outcome"] == DISCARD
 
     def chosen_works(self, topic):
-        """The model's choice among the usable works that no earlier run has taken up."""
+        """The model's choice, best first, among the supported works that no earlier run has taken up."""
         found = [item_id for words in topic.searches for item_id in search(words, self.services.fetch)]
         untried = [item_id for item_id in found if not self.is_taken_up(item_id)]
-        works = {work.item_id: work for work in self.read_works(topic, untried)}
-        if not works:
+        offered = {entry.work.item_id: entry for entry in self.supported_works(topic, untried)}
+        if not offered:
             return []
         try:
-            answer = self.services.ask(choice_prompt(topic, works.values()))
-            return [works[item_id] for item_id in parse_choice(answer, works)]
+            answer = self.services.ask(choice_prompt(topic, offered.values()))
+            return [offered[item_id] for item_id in parse_choice(answer, offered)]
         except (ModelUnavailable, ChoiceUnavailable) as error:
             raise ChoiceUnavailable(f"{topic.primer_of}: {error}; no work was judged") from error
 
@@ -158,60 +164,60 @@ class PrimerRun(CurationRun):
         card_id = f"primer:{item_id}"
         return any(row["id"] == card_id for row in self.rows()) or first_attempt_recorded(self.drafts, card_id)
 
-    def read_works(self, topic, item_ids):
-        return read_works(topic, item_ids, self.recorded_sources, self.services.fetch, self.today())
+    def supported_works(self, topic, item_ids):
+        works = read_works(topic, item_ids, self.recorded_sources, self.services.fetch, self.today())
+        return supported_works(works, self.services.fetch)
 
     # --- The first attempt.
 
-    def require_draft(self, topic, item_id):
+    def resume_draft(self, topic, card_id):
         """Draft a recorded choice whose run was stopped before its attempt began."""
-        card_id = f"primer:{item_id}"
-        if not first_attempt_recorded(self.drafts, card_id):
-            works = self.read_works(topic, [item_id])
-            if not works:
-                raise CurationError(f"{card_id}: the item is no longer usable; remove its row from "
-                                    f"{self.candidates.name} to choose another work")
-            self.draft(works[0])
-        self.require_model_run(card_id)
+        if first_attempt_recorded(self.drafts, card_id):
+            self.require_model_run(card_id)
+            return
+        supported = self.supported_works(topic, [self.row(card_id)["source_id"]])
+        if not supported:
+            raise CurationError(f"{card_id}: the item is no longer usable or its evidence no longer suffices; "
+                                f"remove its row from {self.candidates.name} to choose another work")
+        self.draft(supported[0])
 
-    def draft(self, work):
-        """Record attempt 1 from the work's evidence, or the refusal that its evidence is too thin."""
-        source = self.prepared_source(work)  # an outage stops here, before anything is recorded
-        self.record_row(work_row(work))
-        run_attempt(work.card_id, self.candidates, self.root, self.drafts, self.draft_config, self.today(),
-                    form=replace(PRIMER_CARD, source=source))
-        self.require_model_run(work.card_id)
-
-    def prepared_source(self, work):
-        """The `CardForm.source` of a first attempt: the finished bundle, or the refusal to build one."""
-        try:
-            bundle = primer_bundle(work, self.services.fetch)
-        except InsufficientEvidence as insufficient:
-            refusal = insufficient
-
-            def refuse(candidate, config, root):
-                raise refusal
-
-            return refuse
+    def draft(self, supported):
+        """Record the choice and its attempt 1."""
+        work, bundle = supported.work, supported.bundle
         if bundle.mode == PUBLIC_DOMAIN and not data_use_confirmed(self.draft_config):
             raise DataUseUnconfirmed(f"{work.card_id}: its public-domain text may be sent to the drafting service "
                                      "only once the owner's consent is recorded as [draft].openai_data_use")
-        return lambda candidate, config, root: bundle
+        self.record_row(work_row(work))
+        run_attempt(work.card_id, self.candidates, self.root, self.drafts, self.draft_config, self.today(),
+                    form=replace(PRIMER_CARD, source=lambda candidate, config, root: bundle))
+        self.require_model_run(work.card_id)
 
     def require_model_run(self, card_id):
         """A draft that had its evidence but no model run is the workshop's fault, not the work's."""
-        first = self.first_attempt(card_id)
+        first = read_attempt(self.drafts, card_id, 1)
         if first.bundle_digest is not None and first.draft_runs == 0:
-            raise DraftUnavailable(f"{card_id}: the first attempt recorded no model run ({first.error}); fix the "
-                                   f"cause, remove drafts/{card_stem(card_id)}.1.* and run primers.py again")
+            raise DraftUnavailable(f"{card_id}: the first attempt recorded no model run ({first.error}); "
+                                   f"{self.repair_steps(first)}")
+        self.require_draft_service(first)
 
-    def first_attempt(self, card_id):
-        return DraftAttempt(**json.loads(attempt_file(self.drafts, card_id, 1).read_bytes()))
+    def require_draft_service(self, attempt):
+        """A work whose drafting service failed keeps its attempt."""
+        if attempt.service_failed:
+            raise DraftUnavailable(f"{attempt.card_id}: the drafting service failed during attempt {attempt.attempt} "
+                                   f"({attempt.error}); {self.repair_steps(attempt)}")
+
+    @staticmethod
+    def repair_steps(attempt):
+        return (f"fix the cause, remove drafts/{card_stem(attempt.card_id)}.{attempt.attempt}.* and run "
+                "primers.py again")
 
     # --- `candidates/primers.tsv`: the works taken up so far.
 
     def rows(self):
         return list(measures.rows(self.candidates, *PRIMER_COLUMNS)) if self.candidates.exists() else []
+
+    def topic_rows(self, topic):
+        return [row for row in self.rows() if row["primer_of"] == topic.primer_of]
 
     def row(self, card_id):
         return next(row for row in self.rows() if row["id"] == card_id)
@@ -245,7 +251,8 @@ def parse_args(argv):
 def report_short(tally):
     """Say on standard error which topics have no Primer and what happens to the others."""
     for topic in tally.short:
-        print(f"{topic.primer_of} ({topic.question}): no passing Primer; the next run chooses another work",
+        print(f"{topic.primer_of} ({topic.question}): no passing Primer; the next run chooses among the "
+              "works not yet tried, also one left out for thin evidence once its text is verified",
               file=sys.stderr)
     print(f"{tally.pending} passing Primers stay pending and unsigned", file=sys.stderr)
 

@@ -4,15 +4,13 @@ An imported helper: it prints nothing. `PRIMER_CARD` plugs these rules into the 
 and the checks that all cards share.
 """
 
-import json
 from pathlib import Path
 import re
 
 from approval import passed_finding
-from attempts import attempt_file
 from curation_files import read_text
 from draft import (
-    CardForm, DraftAttempt, authors_from, byline, decode_answer, ron_list, ron_str, terms_ron,
+    CardForm, authors_from, byline, decode_answer, read_attempt, ron_list, ron_str, terms_ron,
     validate_evidence_rows,
 )
 from primer_work import PRIMER_FIELD, PUBLIC_DOMAIN, TOPICS, WORK_LICENCE
@@ -26,7 +24,12 @@ FICTIONAL_NAMES_PATH = ROOT / "tables/fictional_names.txt"
 PUBLIC_DOMAIN_MARK = "https://creativecommons.org/publicdomain/mark/1.0/"
 TEXT_FIELDS = ("known", "found", "matters")
 ANSWER_KEYS = {"part_a", "part_b", "part_d", "part_e"}
-NUMBER = re.compile(r"[0-9]+(?:[.,][0-9]+)*")
+# "One" is left out: it is mostly a pronoun or an article.
+NUMBER_WORDS = ("two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen "
+                "seventeen eighteen nineteen twenty thirty forty fifty sixty seventy eighty ninety "
+                "dozen hundred thousand million billion").split()
+NUMBER = re.compile(rf"[0-9]+(?:[.,][0-9]+)*|\b(?:{'|'.join(NUMBER_WORDS)})(?=s?\b)", re.I)
+MIN_QUOTE_WORDS = 3  # a shorter quote stands in almost any evidence, so it proves nothing
 FOUNDING_ID = re.compile(r"\b(?:ENG|MAT|PHY|COM|BIO|PLA)-[0-9][a-z]\b", re.I)
 WORLD = re.compile(r"\b(?:Aetherfall|Hearthkeel|Ironcrown|Tidewardens?|Founding cards?)\b", re.I)
 
@@ -76,13 +79,13 @@ def mention_findings(candidate, answer):
     """A Primer is a classic on a related question: it never names its Founding card or the world's craft."""
     text = "\n".join(map(joined, shipped_texts(answer)))
     own_name = topic_of(candidate).founding_name
-    findings = []
-    if re.search(rf"\b{re.escape(own_name)}\b", text, re.I) or FOUNDING_ID.search(text):
-        findings.append("the text names the Founding card it stands beside")
-    other_names = [name for name in read_text(FICTIONAL_NAMES_PATH).splitlines() if name and name != own_name]
-    # Case matters here: "still air" and "far link" are ordinary words, "Still Air" is a name.
-    findings += [f"the text uses the fictional name {name!r}" for name in other_names
-                 if re.search(rf"\b{re.escape(name)}\b", text)]
+    # Case matters in a name: "the count" and "still air" are ordinary words, "The Count" is a name.
+    # Every finding quotes the words, because the rewrite is told nothing else about them.
+    findings = [f"the text names the Founding card it stands beside: {mention!r}"
+                for mention in (*re.findall(rf"\b{re.escape(own_name)}\b", text)[:1],
+                                *dict.fromkeys(FOUNDING_ID.findall(text)))]
+    findings += [f"the text uses the fictional name {name!r}" for name in read_text(FICTIONAL_NAMES_PATH).splitlines()
+                 if name and name != own_name and re.search(rf"\b{re.escape(name)}\b", text)]
     if world := WORLD.search(text):
         findings.append(f"the text mentions the world of the game ({world[0]})")
     return findings
@@ -94,20 +97,32 @@ def record_text(bundle):
     return joined(" ".join((*facts["facts"], facts["title"], *facts["authors"], str(facts["year"]), facts["venue"])))
 
 
+def numbers_in(text):
+    """The numbers in digits or words, each once and in order; "Hundreds" counts as "hundred"."""
+    return dict.fromkeys(number.lower() for number in NUMBER.findall(text))
+
+
 def evidence_numbers(bundle):
     """The numbers a Primer may use; the script's own "Fact 3." labels are not among them."""
     work_text = bundle.text if bundle.mode == PUBLIC_DOMAIN else ""
-    return set(NUMBER.findall(f"{work_text} {record_text(bundle)}"))
+    return numbers_in(f"{work_text} {record_text(bundle)}")
+
+
+def is_quoted(quote, evidence):
+    """True when these are enough whole words that stand together in the evidence."""
+    words = joined(quote)
+    return (len(words.split()) >= MIN_QUOTE_WORDS
+            and re.search(rf"(?<!\w){re.escape(words)}(?!\w)", evidence) is not None)
 
 
 def evidence_findings(answer, bundle):
     evidence = f"{joined(bundle.text)} {record_text(bundle)}"
-    findings = [f"the quote for {row['sentence']!r} is not in the evidence" for row in answer["part_b"]
-                if not row["quote"].strip() or joined(row["quote"]) not in evidence]
+    findings = [f"the quote for {row['sentence']!r} is not in the evidence as {MIN_QUOTE_WORDS} or more whole words"
+                for row in answer["part_b"] if not is_quoted(row["quote"], evidence)]
     if unproved := unproved_text(answer):
         findings.append(f"no evidence row for this text: {unproved}")
     given = evidence_numbers(bundle)
-    used = dict.fromkeys(number for text in shipped_texts(answer) for number in NUMBER.findall(text))
+    used = numbers_in("\n".join(shipped_texts(answer)))
     findings += [f"invented fact: the number {number} is not in the evidence" for number in used
                  if number not in given]
     return findings
@@ -197,7 +212,7 @@ def primer_card(candidate, answer, model, today, *, bundle):
 
 def recorded_bundle(candidate, config, root):
     """The saved bundle of the first attempt: a rewrite never looks for other evidence."""
-    first = DraftAttempt(**json.loads(attempt_file(root / "drafts", candidate["id"], 1).read_bytes()))
+    first = read_attempt(root / "drafts", candidate["id"], 1)
     return load_bundle(root / "source-bundles", first.bundle_digest)
 
 

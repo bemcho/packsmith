@@ -5,8 +5,15 @@ classic for readers of 14. You choose works only. You state no fact about them, 
 a script takes every fact from the work's Wikidata item.
 
 The topic and the works follow this prompt. Choose each work that is truly about the topic and whose
-facts would let somebody explain what was known before it, what it found or described, and why that
-matters. Put the best choice first. Leave out a work that is only about a person, a later history of the
+evidence would let somebody explain what was known before it, what it found or described, and why that
+matters. Each work states its `evidence`:
+
+- `verified public-domain text`: the writer gets the text of the work itself. That is enough evidence,
+  however few `facts` are listed.
+- `Wikidata facts only`: the writer gets the listed `facts` and nothing else.
+
+Put the best choice first. Among works that are truly about the topic, put one with
+`verified public-domain text` before one with `Wikidata facts only`. Leave out a work that is only about a person, a later history of the
 topic, or a different subject that shares a word with it. An empty list is a good answer when no work fits.
 
 ### Answer: one JSON object and nothing else
