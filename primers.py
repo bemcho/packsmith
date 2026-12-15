@@ -197,19 +197,7 @@ class PrimerRun(CurationRun):
         first = read_attempt(self.drafts, card_id, 1)
         if first.bundle_digest is not None and first.draft_runs == 0:
             raise DraftUnavailable(f"{card_id}: the first attempt recorded no model run ({first.error}); "
-                                   f"{self.repair_steps(first)}")
-        self.require_draft_service(first)
-
-    def require_draft_service(self, attempt):
-        """A work whose drafting service failed keeps its attempt."""
-        if attempt.service_failed:
-            raise DraftUnavailable(f"{attempt.card_id}: the drafting service failed during attempt {attempt.attempt} "
-                                   f"({attempt.error}); {self.repair_steps(attempt)}")
-
-    @staticmethod
-    def repair_steps(attempt):
-        return (f"fix the cause, remove drafts/{card_stem(attempt.card_id)}.{attempt.attempt}.* and run "
-                "primers.py again")
+                                   f"fix the cause, remove drafts/{card_stem(card_id)}.1.* and run primers.py again")
 
     # --- `candidates/primers.tsv`: the works taken up so far.
 

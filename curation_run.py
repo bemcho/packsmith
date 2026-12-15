@@ -113,9 +113,7 @@ class CardDesk:
             if current.digest != self.bundle.digest:
                 raise CurationError(f"{self.card_id}: the source changed since the first attempt")
             self.run.services.rewrite(self.card_id, findings)
-        rewritten = self.attempt(2)
-        self.run.require_draft_service(rewritten)
-        return rewritten
+        return self.attempt(2)
 
     def mechanical_findings(self, attempt):
         if recorded := self.dossier.review(attempt.attempt):
@@ -131,7 +129,8 @@ class CardDesk:
             return stored_check(recorded["check_result"])
         result = self.run.services.check_card(self.card_path, self.bundle, attempt.attempt)
         if result.error in WORKSHOP_FAULTS:
-            raise CheckUnavailable(f"{self.card_id}: {result.error}")
+            raise CheckUnavailable(f"{self.card_id}: {result.error}; the card was not judged and no file has to be "
+                                   "removed. Once the cause is fixed, run the same command again")
         return secret_free(result, self.run.sensitive)
 
     def look_up(self, candidate):
@@ -193,12 +192,6 @@ class CurationRun:
     def services(self):
         """Opened for the first unfinished card, so a finished run needs no login, key or tool."""
         return self._open_services()
-
-    def require_draft_service(self, attempt):
-        """Stop when a failed drafting service must not count against the card.
-
-        It counts here: the plan gives a tier-2 card without an answer its one rewrite, then a discard.
-        """
 
     def signed_cards(self, field):
         """The signed cards of a field; one that no longer matches its proof stops the run."""

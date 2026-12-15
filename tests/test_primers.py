@@ -26,7 +26,7 @@ from primer_work import (
 from primers import CHOICE_PROMPT_PATH, EVIDENCE_LABELS, ChoiceUnavailable, parse_choice, primers_main
 from selection import read_profile
 from sources import NotFound, RedirectRefused, SourceClient, TransportFailed, load_bundle
-from tests.curation_support import DAY, LOOKED_UP, ROOT, six_card_workshop
+from tests.curation_support import DAY, LOOKED_UP, ROOT, six_card_workshop, timing_out
 from tests.primer_support import (
     ANSWERS, BELL, DUST, GASES, LIGHTNING, PD_TEXT, PD_TEXT_URL, SOURCES, SPARE_BELL, THIN_BELL, TIDES,
     VERIFIED_TEXT, FakeWeb, PrimerWorkshop, fixture_work, topic_of,
@@ -708,6 +708,21 @@ class Stops(unittest.TestCase):
         workshop.rewrite_result = None
         self.assertEqual(workshop.run().stdout, "primers: 5 approved, 0 short\n")
         self.assertEqual(workshop.model_calls(BELL), ["rewrite", "check"])
+
+    def test_a_check_that_times_out_costs_a_work_no_attempt(self):
+        for attempt in (1, 2):
+            with self.subTest(attempt=attempt):
+                workshop = PrimerWorkshop(self)
+                if attempt == 2:
+                    workshop.failing[TIDES, 1] = (10,)
+                with patch.object(workshop, "check", timing_out(workshop.check, attempt)):
+                    for _ in range(2):  # however often it times out
+                        out = workshop.run()
+                        self.assertEqual((out.status, workshop.cards("rejected")), (2, []))
+                        self.assertRegex(out.stderr, f"primer:{TIDES}: .*timed out.*no file has to be removed")
+                        self.assertFalse(any("discard" in row for row in workshop.log()))
+                self.assertEqual(workshop.run().stdout, "primers: 5 approved, 0 short\n")
+                self.assertEqual(workshop.model_calls(TIDES), ["check"])  # the recorded drafts stand
 
     def test_an_empty_answer_still_counts_against_the_work(self):
         workshop = PrimerWorkshop(self)

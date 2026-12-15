@@ -19,7 +19,7 @@ from unittest.mock import patch
 
 from budget import Budget, Exhausted
 from check import (
-    BRIEF_SECRET, FINAL_FINDINGS, HARDENING_FLAGS, INDEPENDENT_FINDINGS, MAX_FINDING_TEXT_CHARS,
+    BRIEF_SECRET, CHECK_TIMED_OUT, FINAL_FINDINGS, HARDENING_FLAGS, INDEPENDENT_FINDINGS, MAX_FINDING_TEXT_CHARS,
     NEVER_LAUNCHED, NO_CAP, NO_WRAPPER_REPORT, NOT_SUCCESS, PROMPT_PATH, PROMPT_UNREADABLE, REQUEST_SECRET,
     TEXT_TOO_LONG, UNAVAILABLE, UNSUPPORTED_CLAUDE, CheckRequestError, CheckResultMismatch,
     FindingsRefused, card_digest, check_card, final_checklist, kill_process_group, prompt_text,
@@ -685,7 +685,7 @@ class FailClosed(unittest.TestCase):
             return subprocess.run(argv, **kwargs)
 
         result = rig.check(run=timing_out)  # Rig.check asserts the staging root is gone
-        self.assertEqual((result.passed, result.error, result.cost_usd), (False, "timeout", None))
+        self.assertEqual((result.passed, result.error, result.cost_usd), (False, CHECK_TIMED_OUT, None))
         result = rig.check(run=missing)
         self.assertEqual((result.passed, result.error), (False, UNAVAILABLE))
         self.assertIsNone(rig.call())
@@ -759,7 +759,7 @@ class ProcessGroup(unittest.TestCase):
 
         with patch("check.kill_process_group", spying_kill):
             result = rig.check(timeout_s=3)
-        self.assertEqual((result.passed, result.error, result.cost_usd), (False, "timeout", None))
+        self.assertEqual((result.passed, result.error, result.cost_usd), (False, CHECK_TIMED_OUT, None))
 
         recorded = rig.dir / "wrapper/processes.json"
         self.assertTrue(recorded.exists(), "the sleeping wrapper never started within the timeout")

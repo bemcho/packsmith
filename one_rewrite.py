@@ -18,6 +18,8 @@ from selection import read_profile
 
 
 FAILED_OUTCOME = {1: REWRITE, 2: DISCARD}  # the first failure earns the one rewrite
+# How each attempt is made again once its files are removed.
+REDRAFT = {1: "draft this card again (draft.py, or primers.py for a Primer)", 2: "run the same command again"}
 OTHER_BUNDLE = "the rewrite did not use the first attempt's source bundle"
 
 
@@ -155,7 +157,16 @@ def require_finished(first_attempt):
         card_id = first_attempt.card_id
         raise DraftUnavailable(
             f"{card_id}: the first attempt was interrupted; remove drafts/{card_stem(card_id)}.1.* and any "
-            "unsigned card and notes it left, then draft this card again (draft.py, or primers.py for a Primer)")
+            f"unsigned card and notes it left, then {REDRAFT[1]}")
+
+
+def require_draft_service(attempt):
+    """A drafting service that failed is no evidence against the card, so the attempt is made again."""
+    if attempt.service_failed:
+        raise DraftUnavailable(
+            f"{attempt.card_id}: the drafting service failed during attempt {attempt.attempt} ({attempt.error}); "
+            f"fix the cause, remove drafts/{card_stem(attempt.card_id)}.{attempt.attempt}.* and "
+            f"{REDRAFT[attempt.attempt]}")
 
 
 def require_answered(card_id, lookup):
@@ -186,9 +197,11 @@ def curate(candidate, first_attempt, draft, mechanical_check, check_model, retra
     `draft(findings)` writes the one rewrite, `mechanical_check(attempt)` returns findings,
     `check_model(attempt)` a CheckResult and `retraction(candidate)` a RetractionResult.
     `record(review, lookup)` keeps each review before the next step. An attempt that never ran to
-    its end raises DraftUnavailable, and a look-up that got no answer LookupUnavailable.
+    its end, or whose drafting service failed, raises DraftUnavailable, and a look-up that got no
+    answer LookupUnavailable.
     """
     require_finished(first_attempt)
+    require_draft_service(first_attempt)
     if first_attempt.bundle_digest is None:
         return rejected(first_attempt, f"no valid source: {first_attempt.error}", None, record)
     lookup = retraction(candidate)
@@ -206,6 +219,7 @@ def curate(candidate, first_attempt, draft, mechanical_check, check_model, retra
     if reviews[0].outcome == REWRITE:
         rewritten = draft(reviews[0].findings)
         require_started(rewritten)
+        require_draft_service(rewritten)
         reviews.append(review(rewritten))
     return outcome_of(reviews)
 
