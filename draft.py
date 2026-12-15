@@ -271,7 +271,8 @@ def codex_draft(config, prompt_text, run, sensitive):
                             env=env, timeout=config.get("codex_timeout_s", 600))
             called = True
             if any(contains_secret(value, sensitive) for value in (completed.stdout, completed.stderr)):
-                return DraftResult(error="unsafe diagnostics", called=True)
+                return DraftResult(error="unsafe diagnostics", called=True,
+                                   service_failed=completed.returncode != 0)
             if completed.returncode:
                 return DraftResult(error=f"exit {completed.returncode}", called=True, service_failed=True)
             if result_path.resolve() != result_path or not result_path.is_file():

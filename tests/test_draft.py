@@ -193,6 +193,14 @@ class DraftTests(unittest.TestCase):
                     result = send(http_config(), "prompt")
                 self.assertEqual((result.service_failed, result.error, result.called), (True, error, True))
 
+    def test_credential_shaped_output_hides_the_text_but_not_a_failed_service(self):
+        leak = "login lost for sk-proj-" + "Ab1" * 10
+        for exit_code, failed in ((1, True), (0, False)):
+            with self.subTest(exit_code=exit_code):
+                result = send(config(), "prompt", run=fake_codex(exit_code=exit_code, stderr=leak))
+                self.assertEqual((result.service_failed, result.error, result.called, result.response),
+                                 (failed, "unsafe diagnostics", True, None))
+
     def test_the_attempt_records_whether_the_service_failed(self):
         for name, run, failed in (("exit", fake_codex(exit_code=1), True), ("empty answer", fake_codex(""), False),
                                   ("unreadable answer", fake_codex("no JSON"), False),
