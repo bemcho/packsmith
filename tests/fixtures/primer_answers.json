@@ -1,0 +1,211 @@
+{
+ "Q9000001": {
+  "part_a": {
+   "known": "Sailors once worked out each tide with long sums.",
+   "found": "A machine with one wheel for each simple motion can add up the tide. A cord over the wheels moves a pen that draws the sea's height for the days ahead.",
+   "matters": "The curve is still only as good as the tide records behind it.",
+   "terms": [
+    [
+     "tide",
+     "The regular rise and fall of the sea."
+    ]
+   ]
+  },
+  "part_b": [
+   {
+    "sentence": "Sailors once worked out each tide with long sums.",
+    "quote": "Sailors once had to work out every tide by long sums.",
+    "place": "Text, sentence 1"
+   },
+   {
+    "sentence": "A machine with one wheel for each simple motion can add up the tide.",
+    "quote": "The machine has one wheel for each simple motion.",
+    "place": "Text, sentence 3"
+   },
+   {
+    "sentence": "A cord over the wheels moves a pen that draws the sea's height for the days ahead.",
+    "quote": "A pen on the cord draws the height of the sea for the days ahead.",
+    "place": "Text, sentence 5"
+   },
+   {
+    "sentence": "The curve is still only as good as the tide records behind it.",
+    "quote": "The curve is only as good as the tide records from which the wheels are set.",
+    "place": "Text, sentence 6"
+   }
+  ],
+  "part_d": {
+   "name": "Adding Up Tides"
+  },
+  "part_e": []
+ },
+ "Q9000002": {
+  "part_a": {
+   "known": "Bringing lost cargo up from the sea bed means working under water.",
+   "found": "An open-bottomed chamber can carry people and trapped air under water. Weighted barrels can bring fresh air down to them.",
+   "matters": "That lets people stay below the surface without coming up.",
+   "terms": []
+  },
+  "part_b": [
+   {
+    "sentence": "Bringing lost cargo up from the sea bed means working under water.",
+    "quote": "work of bringing lost cargo up from the sea bed",
+    "place": "Fact 2"
+   },
+   {
+    "sentence": "An open-bottomed chamber can carry people and trapped air under water.",
+    "quote": "open-bottomed chamber that carries people and trapped air under water",
+    "place": "Fact 1"
+   },
+   {
+    "sentence": "Weighted barrels can bring fresh air down to them.",
+    "quote": "container of fresh air lowered to people under water",
+    "place": "Fact 3"
+   },
+   {
+    "sentence": "That lets people stay below the surface without coming up.",
+    "quote": "time spent below the surface without coming up",
+    "place": "Fact 4"
+   }
+  ],
+  "part_d": {
+   "name": "Air for Divers"
+  },
+  "part_e": []
+ },
+ "Q9000012": {
+  "part_a": {
+   "known": "Bringing lost cargo up from the sea bed means working under water.",
+   "found": "An open-bottomed chamber can carry people and trapped air under water. Weighted barrels can bring fresh air down to them.",
+   "matters": "That lets people stay below the surface without coming up.",
+   "terms": []
+  },
+  "part_b": [
+   {
+    "sentence": "Bringing lost cargo up from the sea bed means working under water.",
+    "quote": "work of bringing lost cargo up from the sea bed",
+    "place": "Fact 2"
+   },
+   {
+    "sentence": "An open-bottomed chamber can carry people and trapped air under water.",
+    "quote": "open-bottomed chamber that carries people and trapped air under water",
+    "place": "Fact 1"
+   },
+   {
+    "sentence": "Weighted barrels can bring fresh air down to them.",
+    "quote": "container of fresh air lowered to people under water",
+    "place": "Fact 3"
+   },
+   {
+    "sentence": "That lets people stay below the surface without coming up.",
+    "quote": "time spent below the surface without coming up",
+    "place": "Fact 4"
+   }
+  ],
+  "part_d": {
+   "name": "Air for Divers"
+  },
+  "part_e": []
+ },
+ "Q9000003": {
+  "part_a": {
+   "known": "A fog is a cloud of small water drops near the ground.",
+   "found": "A cloud droplet forms on a particle in the air. Air held in a closed glass vessel can be used to study this.",
+   "matters": "Very small dust particles carried by the air are part of how clouds begin.",
+   "terms": []
+  },
+  "part_b": [
+   {
+    "sentence": "A fog is a cloud of small water drops near the ground.",
+    "quote": "cloud of small water drops near the ground",
+    "place": "Fact 4"
+   },
+   {
+    "sentence": "A cloud droplet forms on a particle in the air.",
+    "quote": "tiny drop of water formed on a particle in air",
+    "place": "Fact 1"
+   },
+   {
+    "sentence": "Air held in a closed glass vessel can be used to study this.",
+    "quote": "closed glass vessel that holds air for an experiment",
+    "place": "Fact 3"
+   },
+   {
+    "sentence": "Very small dust particles carried by the air are part of how clouds begin.",
+    "quote": "very small solid particles carried by air",
+    "place": "Fact 2"
+   }
+  ],
+  "part_d": {
+   "name": "Dust and Fog"
+  },
+  "part_e": []
+ },
+ "Q9000004": {
+  "part_a": {
+   "known": "Two or more gases can spread through the same space.",
+   "found": "Each gas in a mixture gives its own share of the total pressure. A glass tube of mercury shows that pressure.",
+   "matters": "Water mixed into the air as a gas can be thought of in the same way.",
+   "terms": []
+  },
+  "part_b": [
+   {
+    "sentence": "Two or more gases can spread through the same space.",
+    "quote": "two or more gases spread through the same space",
+    "place": "Fact 2"
+   },
+   {
+    "sentence": "Each gas in a mixture gives its own share of the total pressure.",
+    "quote": "share of the total pressure that one gas in a mixture gives",
+    "place": "Fact 1"
+   },
+   {
+    "sentence": "A glass tube of mercury shows that pressure.",
+    "quote": "glass tube of mercury that shows pressure",
+    "place": "Fact 3"
+   },
+   {
+    "sentence": "Water mixed into the air as a gas can be thought of in the same way.",
+    "quote": "water as a gas mixed into the air",
+    "place": "Fact 4"
+   }
+  ],
+  "part_d": {
+   "name": "Sharing the Pressure"
+  },
+  "part_e": []
+ },
+ "Q9000005": {
+  "part_a": {
+   "known": "Lightning is a large electric spark in the sky during a storm.",
+   "found": "A pointed metal rod can lead electric charge to the ground. Its sharp tip draws off the charge.",
+   "matters": "Such a rod helps to keep houses and ships safe from damage.",
+   "terms": []
+  },
+  "part_b": [
+   {
+    "sentence": "Lightning is a large electric spark in the sky during a storm.",
+    "quote": "large electric spark in the sky during a storm",
+    "place": "Fact 1"
+   },
+   {
+    "sentence": "A pointed metal rod can lead electric charge to the ground.",
+    "quote": "pointed metal rod that leads electric charge to the ground",
+    "place": "Fact 2"
+   },
+   {
+    "sentence": "Its sharp tip draws off the charge.",
+    "quote": "sharp piece of metal that draws off electric charge",
+    "place": "Fact 3"
+   },
+   {
+    "sentence": "Such a rod helps to keep houses and ships safe from damage.",
+    "quote": "keeping houses and ships safe from damage",
+    "place": "Fact 4"
+   }
+  ],
+  "part_d": {
+   "name": "Rods against Lightning"
+  },
+  "part_e": []
+ }
+}

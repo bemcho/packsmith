@@ -30,7 +30,7 @@ class DraftUnavailable(CurationError):
 
 
 class LookupUnavailable(CurationError):
-    """Crossref gave no usable answer, which says nothing about the card."""
+    """The retraction look-up got no usable answer, which says nothing about the card."""
 
 
 class CheckUnavailable(CurationError):
@@ -155,15 +155,15 @@ def require_finished(first_attempt):
         card_id = first_attempt.card_id
         raise DraftUnavailable(
             f"{card_id}: the first attempt was interrupted; remove drafts/{card_stem(card_id)}.1.* and any "
-            "unsigned card and notes it left, then run draft.py for this card again")
+            "unsigned card and notes it left, then draft this card again (draft.py, or primers.py for a Primer)")
 
 
 def require_answered(card_id, lookup):
-    """Crossref being out is no evidence against the source, so the card waits for the next run."""
+    """A service being out is no evidence against the source, so the card waits for the next run."""
     if lookup.unanswered:
         raise LookupUnavailable(
-            f"{card_id}: {lookup_reason(lookup)}; the card was not judged, run curate.py again later. "
-            "If Crossref never answers for it, README section 13 says how to set the card aside")
+            f"{card_id}: {lookup_reason(lookup)}; the card was not judged. Run curate.py (primers.py "
+            "for a Primer) again later. If it is never answered, README section 13 says how to set the card aside")
 
 
 def require_started(rewrite):
@@ -176,8 +176,8 @@ def require_started(rewrite):
         stem = card_stem(rewrite.card_id)
         raise DraftUnavailable(
             f"{rewrite.card_id}: the rewrite recorded no model run ({rewrite.error}); fix the cause, remove "
-            f"drafts/{stem}.2.* and run curate.py again. If {stem}.ron.2.bak is beside the card, it is the "
-            f"first draft: before that run, delete {stem}.ron and rename the backup to {stem}.ron")
+            f"drafts/{stem}.2.* and run the same command again. If {stem}.ron.2.bak is beside the card, it "
+            f"is the first draft: before that run, delete {stem}.ron and rename the backup to {stem}.ron")
 
 
 def curate(candidate, first_attempt, draft, mechanical_check, check_model, retraction, record):
@@ -186,7 +186,7 @@ def curate(candidate, first_attempt, draft, mechanical_check, check_model, retra
     `draft(findings)` writes the one rewrite, `mechanical_check(attempt)` returns findings,
     `check_model(attempt)` a CheckResult and `retraction(candidate)` a RetractionResult.
     `record(review, lookup)` keeps each review before the next step. An attempt that never ran to
-    its end raises DraftUnavailable, and a look-up that Crossref did not answer LookupUnavailable.
+    its end raises DraftUnavailable, and a look-up that got no answer LookupUnavailable.
     """
     require_finished(first_attempt)
     if first_attempt.bundle_digest is None:

@@ -29,6 +29,16 @@ def write_json(path, value):
     atomic_write(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
 
 
+def write_table(path, columns, rows):
+    """Replace a TSV table."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    buffer = io.StringIO()
+    writer = csv.DictWriter(buffer, columns, delimiter="\t", lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(rows)
+    atomic_write(path, buffer.getvalue())
+
+
 class Shelf:
     """One field's card folders. `packsmith build` reads only the active one."""
 
@@ -111,20 +121,12 @@ class CheckLog:
         if row not in kept:
             kept.append(row)
         if kept != rows:
-            self._write(kept)
+            write_table(self.path, measures.CHECK_COLUMNS, kept)
 
     def final_row(self, card_id):
         """The card's last row once its outcome is settled, else None."""
         rows = [row for row in self.rows() if row["card"] == card_id]
         return rows[-1] if rows and rows[-1]["outcome"] != REWRITE else None
-
-    def _write(self, rows):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        buffer = io.StringIO()
-        writer = csv.DictWriter(buffer, measures.CHECK_COLUMNS, delimiter="\t", lineterminator="\n")
-        writer.writeheader()
-        writer.writerows(rows)
-        atomic_write(self.path, buffer.getvalue())
 
 
 class Dossier:

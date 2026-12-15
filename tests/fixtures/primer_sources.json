@@ -1,0 +1,20 @@
+{
+  "Q9000001": {
+    "work": "The Tide Gauge, Tidal Harmonic Analyser, and Tide Predicter (1881)",
+    "page_url": "https://scans.example.test/tide-predicter",
+    "text_url": "https://scans.example.test/tide-predicter.txt",
+    "licence": "PD-old",
+    "basis": "Published in 1881; the author died in 1907.",
+    "verified_on": "2026-12-15",
+    "text_sha256": "1a223c3d57d63c328ac28f23ae33b99fc708e7f2a1e17069db287e1b9fa914b4"
+  },
+  "Q9000022": {
+    "work": "A Short Note on Diving (1717)",
+    "page_url": "https://scans.example.test/unverified-diving",
+    "text_url": "https://scans.example.test/unverified-diving.txt",
+    "licence": null,
+    "basis": null,
+    "verified_on": null,
+    "text_sha256": null
+  }
+}

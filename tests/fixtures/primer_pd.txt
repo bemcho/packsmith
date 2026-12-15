@@ -1,0 +1,3 @@
+THE TIDE PREDICTER. (Synthetic test text, written for this fixture.)
+
+Sailors once had to work out every tide by long sums. The rise and fall of the sea can be treated as many simple up-and-down motions added together. The machine has one wheel for each simple motion. A single cord passes over all the wheels and adds their motions. A pen on the cord draws the height of the sea for the days ahead. The curve is only as good as the tide records from which the wheels are set.

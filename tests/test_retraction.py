@@ -13,6 +13,7 @@ from retraction import (
     NO_RECORD, NOT_HELD, OTHER_WORK, UNSAFE, WITHHELD, is_date, normalize_doi, updates_url, works_url,
 )
 from sources import NotFound, TransportFailed
+from tests.primer_support import BELL, SPARE_BELL, FakeWeb
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE = json.loads((ROOT / "tests/fixtures/retraction_cases.json").read_text(encoding="utf-8"))
@@ -222,6 +223,31 @@ class Retraction(unittest.TestCase):
         self.assertEqual(len(fetch.crossref_urls()), 2)
         adverse, _ = look_up("primer_with_doi", "retraction")
         self.assertFalse(adverse.clean)
+
+    def test_a_primer_without_a_doi_rests_on_its_wikidata_item(self):
+        web = FakeWeb()
+        candidate = {"source": "Wikidata", "source_id": BELL, "doi": ""}
+        clean = retraction.item_retraction(candidate, web, TODAY)
+        self.assertEqual((clean.clean, clean.date, clean.evidence), (True, TODAY, (f"wikidata:{BELL}",)))
+        corrected = retraction.item_retraction(dict(candidate, source_id="Q9000052"), web, TODAY)
+        self.assertEqual((corrected.clean, corrected.notices), (False, (f"correction:wikidata:{BELL}",)))
+        self.assertFalse(corrected.unanswered)
+
+    def test_a_primer_with_a_doi_needs_both_records_clean(self):
+        web = FakeWeb()
+        candidate = {"source": "Wikidata", "source_id": SPARE_BELL, "doi": DOI}
+        clean = retraction.item_retraction(candidate, web, TODAY)
+        self.assertEqual(clean.evidence, (f"wikidata:{SPARE_BELL}", f"crossref:works/{DOI}",
+                                          f"crossref:works?filter=updates:{DOI}"))
+        for host in ("wikidata.org", "crossref.org"):
+            with self.subTest(host):
+                web.down = lambda url: host in url
+                result = retraction.item_retraction(candidate, web, TODAY)
+                self.assertEqual((result.clean, result.date, result.unanswered), (False, None, True))
+
+    def test_an_item_wikidata_does_not_hold_is_an_answer_and_not_an_outage(self):
+        result = retraction.item_retraction({"source_id": "Q404", "doi": ""}, FakeWeb(), TODAY)
+        self.assertEqual((result.clean, result.unanswered, result.error), (False, False, retraction.ITEM_NOT_HELD))
 
     def test_the_date_is_only_the_given_calendar_date(self):
         for bad in ("2026-13-01", "2026-02-30", "26-12-13", "2026-12-13T00:00", "", None, 20261213):

@@ -60,4 +60,12 @@ Return exactly one JSON object with exactly these two keys. No other text, no co
 
 **Primers.** If the card's `primer_of` is not `None`, it is a Primer, and 19, 20 and 23 have no use rows to judge: give each of those three the status `not-applicable` with a reason. Every other number is still judged. If `primer_of` is `None`, none of the 18 may be `not-applicable`.
 
+A Primer explains a classic work. Its bundle holds either the verified public-domain text of the work (`mode` is `public-domain`) or only numbered, credited Wikidata facts (`facts-only`). Wherever the table says "the paper", read "the evidence in the bundle", and judge a Primer like this:
+
+- A `source_location` may be a numbered fact, such as "Fact 2".
+- 1, 7, 8 and 9: the evidence in the bundle is all there is. A true statement that you only remember is `not found`.
+- 3: judge the record in the bundle (`notices`). A Primer shows no DOI.
+- 17, 18 and 22: the tag, tier 1 and the field are fixed for a Primer. Pass them when the work belongs to that science and the text needs school science alone.
+- 21: the text speaks about the real work only. It names no card, place, people or craft of the game, and it does not say or hint that the work led to, explains or is used by anything invented.
+
 If you cannot tell whether a finding holds, mark it `fail` and say what is missing. A reason never repeats a secret, a key, a token or any text that looks like one.

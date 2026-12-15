@@ -381,6 +381,11 @@ def read_candidate(path, card_id):
     return matches[0]
 
 
+def data_use_confirmed(config):
+    """The owner's recorded consent to send licence-eligible material to the drafting service (H42)."""
+    return config.get("openai_data_use") == "licensed-material"
+
+
 def rewrite_section(findings):
     """The part of a rewrite's prompt that says what failed; empty for a first draft."""
     if not findings:
@@ -484,7 +489,11 @@ def validate_worksheet(answer):
     if second is not None and (not isinstance(second, dict)
                                or not all(isinstance(second.get(k), str) for k in ("tag", "passage"))):
         raise ValueError("invalid second tag")
-    for row in answer["part_b"]:
+    validate_evidence_rows(answer["part_b"])
+
+
+def validate_evidence_rows(rows):
+    for row in rows:
         if not isinstance(row, dict) or not all(isinstance(row.get(k), str) for k in ("sentence", "quote", "place")):
             raise ValueError("invalid evidence row")
 
@@ -644,6 +653,12 @@ def use_ron(card_id, row, indent):
     return area, f"(\n{inner}{indent})"
 
 
+def terms_ron(terms):
+    if not isinstance(terms, list) or not all(isinstance(pair, list) and len(pair) == 2 for pair in terms):
+        raise ValueError("expected term and meaning pairs")
+    return ron_list(f"({ron_str(term)}, {ron_str(meaning)})" for term, meaning in terms)
+
+
 def validate_candidate(candidate, card_id):
     source_id = candidate.get("source_id", "")
     authors, count = authors_from(candidate)
@@ -680,10 +695,7 @@ def skeleton(candidate, answer, model, today, *, bundle=None):
         raise ValueError("expected three distinct areas and a common use")
     if d["common_use"]["effects"] != ["Text"] or d["common_use"]["measures"] != []:
         raise ValueError("expected a Text common use")
-    terms = a["terms"]
-    if not isinstance(terms, list) or not all(isinstance(pair, list) and len(pair) == 2 for pair in terms):
-        raise ValueError("expected term and meaning pairs")
-    terms = ron_list(f"({ron_str(term)}, {ron_str(meaning)})" for term, meaning in terms)
+    terms = terms_ron(a["terms"])
     use_rows = "".join(f"            {row},\n" for _, row in uses)
     return f"""#![enable(implicit_some)]
 (
