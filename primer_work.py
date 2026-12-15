@@ -239,15 +239,28 @@ class SupportedWork:
     work: PrimerWork
     bundle: SourceBundle
 
+    @property
+    def lost_its_verified_text(self):
+        source = self.work.source
+        return self.bundle.mode == FACTS_ONLY and source is not None and source.verified_on is not None
+
 
 def supported_works(works, fetch):
-    """The works whose evidence suffices. A thin one is logged only, so better evidence can still bring it back."""
+    """The works whose evidence suffices. A thin one is logged only, so better evidence can still bring it back.
+
+    So is one that lost its verified text: its text may only need a new address.
+    """
     supported = []
     for work in works:
         try:
-            supported.append(SupportedWork(work, primer_bundle(work, fetch)))
+            entry = SupportedWork(work, primer_bundle(work, fetch))
         except InsufficientEvidence as reason:
             LOG.info("%s: %s left out for now (%s)", work.topic.primer_of, work.item_id, reason)
+            continue
+        if entry.lost_its_verified_text:
+            LOG.warning("%s: %s falls back to Wikidata facts alone (%s)", work.topic.primer_of, work.item_id,
+                        entry.bundle.licence_evidence["fallback"])
+        supported.append(entry)
     return supported
 
 

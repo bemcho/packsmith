@@ -21,7 +21,7 @@ from draft import DraftResult
 from primer_card import mention_findings, parse_primer_answer, primer_card, primer_findings
 from primer_work import (
     MIN_EXPLAINING_FACTS, TOPICS, InsufficientEvidence, RecordedSourcesInvalid, VerifiedTextUnreadable, primer_bundle,
-    read_recorded_sources, read_works, work_row,
+    read_recorded_sources, read_works, supported_works, work_row,
 )
 from primers import CHOICE_PROMPT_PATH, EVIDENCE_LABELS, ChoiceUnavailable, parse_choice, primers_main
 from selection import read_profile
@@ -99,6 +99,24 @@ class Evidence(unittest.TestCase):
         self.assertIn("address", bundle.licence_evidence["fallback"])
         with self.assertRaises(InsufficientEvidence):
             primer_bundle(fake_work("verified_pd"), gone)
+
+    def test_a_work_that_falls_back_from_its_verified_text_to_facts_is_logged(self):
+        def gone(url):
+            raise NotFound("HTTP 404")
+
+        verified = replace(fake_work("facts_only"), source=fake_work("verified_pd").source)
+        with self.assertLogs("primer_work", "WARNING") as logged:
+            supported = supported_works([verified], gone)
+        self.assertEqual([entry.bundle.mode for entry in supported], ["facts-only"])
+        self.assertEqual([record.getMessage() for record in logged.records],
+                         [f"PLA-1b: {BELL} falls back to Wikidata facts alone (the verified text is no longer "
+                          "at its address)"])
+
+    def test_a_work_that_never_had_a_verified_text_is_no_fallback(self):
+        unverified = fake_work("unlicensed_scan_insufficient_facts").source
+        works = [fake_work("facts_only"), replace(fake_work("facts_only"), source=unverified)]
+        with self.assertNoLogs("primer_work"):
+            self.assertEqual(len(supported_works(works, FakeWeb())), 2)
 
     def test_a_verified_text_that_its_server_does_not_give_is_an_outage_even_beside_enough_facts(self):
         work = replace(fake_work("facts_only"), source=fake_work("verified_pd").source)
