@@ -28,7 +28,7 @@ class CurationError(Exception):
 
 
 class DraftUnavailable(CurationError):
-    """A recorded attempt never ran to its end, which says nothing about the card."""
+    """A recorded attempt was cut short or its drafting service failed, which says nothing about the card."""
 
 
 class LookupUnavailable(CurationError):

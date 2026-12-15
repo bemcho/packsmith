@@ -1,10 +1,22 @@
+from contextlib import redirect_stderr, redirect_stdout
+from decimal import Decimal
+import io
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-from measures import checks_report, shortlist_report
+from budget import Budget
+from measures import checks_report, main, shortlist_report
 
 FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def checks_output(*options):
+    argv = ["measures.py", "checks", str(FIXTURES / "checks.tsv"), *map(str, options)]
+    with patch("sys.argv", argv), redirect_stdout(io.StringIO()) as out:
+        main()
+    return out.getvalue()
 
 
 class Measures(unittest.TestCase):
@@ -41,6 +53,27 @@ class Measures(unittest.TestCase):
                 file.write_text(bad)
                 with self.assertRaises(ValueError):
                     checks_report(file)
+
+    def test_the_ledger_shows_the_holds_that_no_row_of_the_log_explains(self):
+        with TemporaryDirectory() as root:
+            ledger = Path(root) / "budget.sqlite"
+            budget = Budget(ledger, Decimal("15"))
+            budget.initialize()
+            self.assertIn("\nunsettled checks: 0, holding 0.00 USD", checks_output("--ledger", ledger))
+            for _ in range(2):  # two timed-out checks
+                budget.reserve(Decimal("5"))
+            charged, _ = budget.reserve(Decimal("5"))
+            budget.settle(charged, Decimal("0.12"))
+            self.assertIn("\nunsettled checks: 2, holding 10.00 USD", checks_output("--ledger", ledger))
+        self.assertNotIn("unsettled", checks_output())
+
+    def test_a_missing_ledger_is_an_error_and_is_not_created(self):
+        with TemporaryDirectory() as root:
+            ledger = Path(root) / "budget.sqlite"
+            with redirect_stderr(io.StringIO()) as err, self.assertRaises(SystemExit):
+                checks_output("--ledger", ledger)
+            self.assertIn("unable to open database file", err.getvalue())
+            self.assertFalse(ledger.exists())
 
     def test_shortlist_counts_by_tag(self):
         self.assertEqual(shortlist_report(FIXTURES / "shortlist.tsv"),

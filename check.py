@@ -85,7 +85,8 @@ TEXT_TOO_LONG = f"a finding reason or source location is longer than {MAX_FINDIN
 NOT_SUCCESS = "check run did not report success"
 BUDGET_EXHAUSTED = "Packsmith budget exhausted, ask the owner before continuing"
 BUDGET_UNAVAILABLE = "Packsmith budget unavailable"
-CHECK_TIMED_OUT = "the independent check timed out"
+CHECK_TIMED_OUT = ("the independent check timed out and any Packsmith budget keeps its full cap held; "
+                   "raise [check].timeout_s before running again")
 NO_WRAPPER_REPORT = "the check wrapper failed without a report; see its key file and monthly budget"
 PROMPT_UNREADABLE = "check prompt unreadable"
 BRIEF_SECRET = "brief contains a secret"

@@ -546,7 +546,8 @@ class CommandLine(unittest.TestCase):
                     workshop.failing["arxiv_2401.00001.ron", 1] = (10,)
                 with patch.object(workshop, "check", timing_out(workshop.check, attempt)):
                     for _ in range(2):  # however often it times out
-                        self.assert_stopped(workshop, CARD, "timed out", "no file has to be removed")
+                        self.assert_stopped(workshop, CARD, "timed out", "full cap held",
+                                            "raise [check].timeout_s before running again", "no file has to be removed")
                 self.assertEqual(workshop.run()[:2], (0, "curate: 6 approved, 0 short\n"))
                 self.assertNotIn(("rewrite", CARD), workshop.calls)  # the recorded rewrite stands
 
