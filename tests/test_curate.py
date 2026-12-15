@@ -17,14 +17,12 @@ from check import (
     BUDGET_EXHAUSTED, FINAL_FINDINGS, NEVER_LAUNCHED, NO_WRAPPER_REPORT, card_digest, read_card,
     signed_card_digest,
 )
-from curate import (
-    DraftUnavailable, FieldRun, LookupUnavailable, MechanicalCheckUnavailable, PacksmithCheck, curate,
-    curate_main, default_game, only_run, parse_args,
-)
+from curate import FieldRun, PacksmithCheck, curate_main, default_game, only_run, parse_args
 from curation_files import write_json
 from draft import INTERRUPTED, DraftAttempt, DraftResult
 from harvest import write_tsv
 import measures
+from one_rewrite import DraftUnavailable, LookupUnavailable, MechanicalCheckUnavailable, curate
 from retraction import (
     FETCH_FAILED, INCOMPLETE, MALFORMED, NOT_HELD, OTHER_WORK, RetractionResult, retraction,
 )
