@@ -11,7 +11,8 @@ import tomllib
 import unittest
 from unittest.mock import patch
 
-from check import Receipt, Verdict, build_result, read_card_file, summary, verdict_problems
+from attempts import card_stem
+from check import CHECK_TIMED_OUT, Receipt, Verdict, build_result, read_card_file, summary, verdict_problems
 from curate import curate_main
 from curation_run import Services
 from draft import DraftResult, read_candidate, run_attempt, skeleton
@@ -58,6 +59,17 @@ def check_result(card_path, bundle_digest, attempt, failing=(), model="fake-opus
                         judged, summary(verdict_problems(judged, False)), lambda: CHECKED)
 
 
+def timing_out(check, on_attempt):
+    """The fake `check` whose call for this attempt runs into the time limit."""
+    def timed(card_path, bundle, attempt):
+        result = check(card_path, bundle, attempt)
+        if attempt != on_attempt:
+            return result
+        return replace(result, passed=False, model=None, date=None, cost_usd=None, error=CHECK_TIMED_OUT,
+                       sentence_findings=(), checklist_findings=())
+    return timed
+
+
 class CardCase(unittest.TestCase):
     """One unsigned card file in a temporary directory."""
 
@@ -100,13 +112,18 @@ class Workshop:
         self.draft(f"arxiv:{source_id}", answer_for(tag, effect) if answer is None else answer)
 
     def draft(self, card_id, answer, **rewrite):
-        result = DraftResult(answer or None, "fake-sol-v1", None if answer else "timeout", called=True)
+        result = DraftResult(answer or None, "fake-sol-v1", None if answer else "empty result", called=True)
         return self.record_draft(card_id, result, **rewrite)
 
     def record_draft(self, card_id, result, **rewrite):
         with patch("draft.send", return_value=result) as send:
             run_attempt(card_id, self.candidates, self.root, self.root / "drafts", DRAFT_CONFIG, DAY, **rewrite)
         return send
+
+    def remove_attempt(self, card_id, number):
+        """What the messages about an attempt that a service fault ended ask for."""
+        for path in (self.root / "drafts").glob(f"{card_stem(card_id)}.{number}.*"):
+            path.unlink()
 
     def services(self):
         self.open_calls += 1

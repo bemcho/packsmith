@@ -79,12 +79,10 @@ class DraftResult:
     model: str | None = None
     error: str | None = None
     called: bool = False
+    service_failed: bool = False  # an exhausted quota, a lost login, the network, a timeout or a missing tool
 
 
 INTERRUPTED = "interrupted attempt"  # on record from before the source is read until the attempt ends
-# As `evaluate` records a failed service: an exhausted quota, a lost login, the network or a timeout.
-SERVICE_FAILURE = re.compile(r"discarded: no answer \((?:exit -?[0-9]+|HTTP [0-9]+|timeout"
-                             r"|HTTP request or response failed|Codex or staging unavailable)\)")
 
 
 @dataclass
@@ -97,11 +95,7 @@ class DraftAttempt:
     model: str | None = None
     error: str | None = None
     draft_runs: int = 0
-
-    @property
-    def service_failed(self):
-        """The service was called and failed before it gave an answer that could be judged."""
-        return self.draft_runs > 0 and SERVICE_FAILURE.fullmatch(self.error or "") is not None
+    service_failed: bool = False  # the service gave no answer that could be judged
 
 
 class AttemptRecordInvalid(ValueError):
@@ -279,7 +273,7 @@ def codex_draft(config, prompt_text, run, sensitive):
             if any(contains_secret(value, sensitive) for value in (completed.stdout, completed.stderr)):
                 return DraftResult(error="unsafe diagnostics", called=True)
             if completed.returncode:
-                return DraftResult(error=f"exit {completed.returncode}", called=True)
+                return DraftResult(error=f"exit {completed.returncode}", called=True, service_failed=True)
             if result_path.resolve() != result_path or not result_path.is_file():
                 return DraftResult(error="empty result", called=True)
             response = result_path.read_bytes().decode("utf-8")
@@ -289,11 +283,11 @@ def codex_draft(config, prompt_text, run, sensitive):
                 return DraftResult(error="unsafe response", called=True)
             return DraftResult(response, requested_label(model), called=True)
     except subprocess.TimeoutExpired:
-        return DraftResult(error="timeout", called=True)
+        return DraftResult(error="timeout", called=True, service_failed=True)
     except UnicodeError:
         return DraftResult(error="unreadable result", called=called)
     except (OSError, RuntimeError, ValueError):
-        return DraftResult(error="Codex or staging unavailable", called=called)
+        return DraftResult(error="Codex or staging unavailable", called=called, service_failed=True)
 
 
 def http_open(request, timeout):
@@ -361,11 +355,11 @@ def http_draft(config, prompt_text, sensitive):
     except HTTPError as error:
         with suppress(OSError):
             error.close()
-        return DraftResult(error=f"HTTP {error.code}", called=True)
+        return DraftResult(error=f"HTTP {error.code}", called=True, service_failed=True)
     except TimeoutError:
-        return DraftResult(error="timeout", called=True)
+        return DraftResult(error="timeout", called=True, service_failed=True)
     except (URLError, OSError, HTTPException, ValueError, RecursionError, TypeError):
-        return DraftResult(error="HTTP request or response failed", called=True)
+        return DraftResult(error="HTTP request or response failed", called=True, service_failed=True)
 
     if not isinstance(data, dict) or not isinstance(data.get("response"), str) or not data["response"].strip():
         return DraftResult(error="empty result", called=True)
@@ -925,6 +919,7 @@ def record_attempt(card_id, candidates, root, drafts, config, today, rewrite, fi
         attempt.bundle_digest = bundle.digest
         result = send(config, compose_prompt(bundle, findings, form.prompt_path))
         attempt.draft_runs = int(result.called)
+        attempt.service_failed = result.service_failed
         attempt.model = result.model
         if result.response is not None:
             response = drafts / f"{stem}.{number}.txt"

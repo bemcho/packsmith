@@ -85,13 +85,14 @@ TEXT_TOO_LONG = f"a finding reason or source location is longer than {MAX_FINDIN
 NOT_SUCCESS = "check run did not report success"
 BUDGET_EXHAUSTED = "Packsmith budget exhausted, ask the owner before continuing"
 BUDGET_UNAVAILABLE = "Packsmith budget unavailable"
+CHECK_TIMED_OUT = "the independent check timed out"
 NO_WRAPPER_REPORT = "the check wrapper failed without a report; see its key file and monthly budget"
 PROMPT_UNREADABLE = "check prompt unreadable"
 BRIEF_SECRET = "brief contains a secret"
 REQUEST_SECRET = "request contains a secret"
 # The workshop, not the card, is at fault: such a result says nothing about the card.
 WORKSHOP_FAULTS = frozenset({NO_CAP, UNSUPPORTED_CLAUDE, UNAVAILABLE, BUDGET_EXHAUSTED,
-                             BUDGET_UNAVAILABLE, NO_WRAPPER_REPORT})
+                             BUDGET_UNAVAILABLE, NO_WRAPPER_REPORT, CHECK_TIMED_OUT})
 # A result that counts against the card although no check was launched, so nothing was charged.
 NEVER_LAUNCHED = frozenset({PROMPT_UNREADABLE, BRIEF_SECRET, REQUEST_SECRET})
 
@@ -555,7 +556,7 @@ def launch(settings, name, brief, sensitive, run):
     except (sqlite3.Error, ArithmeticError) as error:
         raise CheckFailed(BUDGET_UNAVAILABLE) from error
     except subprocess.TimeoutExpired as error:
-        raise CheckFailed("timeout") from error
+        raise CheckFailed(CHECK_TIMED_OUT) from error
     except UnicodeError as error:
         raise CheckFailed("unreadable output") from error
     except (OSError, ValueError) as error:

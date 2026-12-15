@@ -31,11 +31,13 @@ from selection import FullPack
 from sources import RETRIES, SourceClient, atomic_write
 from tests.curation_support import (
     CARD, CHECKED, CLEAN, COST, DRAFT_CONFIG, LOOKED_UP, ROOT, TAGS, CardCase, Workshop, answer_for,
-    base_candidate, check_result, load_fixture, six_card_workshop, unsigned_card_text,
+    base_candidate, check_result, load_fixture, six_card_workshop, timing_out, unsigned_card_text,
 )
 from tests.test_check import Rig
 from workshop_services import PacksmithCheck, default_game
 
+SERVICE_ERRORS = ("exit 1", "timeout", "HTTP 429", "HTTP request or response failed", "Codex or staging unavailable")
+SEVENTH = "arxiv:2401.00007"
 SENTINEL = "sentinel-curate-key/test+42"
 TASK_7_APPROVAL_KEYS = {
     "card_id", "rev", "card_digest", "signed_card_digest", "bundle_digest", "draft_model",
@@ -132,14 +134,14 @@ class OneRewrite(CurateCase):
     def test_missing_first_answer_gets_the_one_rewrite(self):
         outcome, fakes = self.curate("no_answer", checks=[()])
         self.assertEqual((fakes.draft_calls, fakes.check_calls, outcome.state), (1, 1, "pass"))
-        self.assertEqual(fakes.rewrite_findings, ["discarded: no answer (timeout)"])
+        self.assertEqual(fakes.rewrite_findings, ["discarded: no answer (empty result)"])
         self.assertEqual(fakes.log_rows[0], [CARD, "1", "rewrite", "no", "0", "1"])
 
     def test_absence_after_the_rewrite_discards(self):
         outcome, fakes = self.curate(checks=[(8,)], rewrite="rewrite_no_answer")
         self.assertEqual((fakes.draft_calls, fakes.check_calls, outcome.state), (1, 1, "discard"))
         self.assertEqual(fakes.log_rows[1], [CARD, "2", "discard", "no", "0", "1"])
-        self.assertIn("no answer (exit 1)", outcome.reason)
+        self.assertIn("no answer (empty result)", outcome.reason)
 
     def test_invalid_source_is_rejected_before_any_call(self):
         outcome, fakes = self.curate("source_failure")
@@ -243,6 +245,14 @@ class OneRewrite(CurateCase):
                    fakes.look_up, fakes.record)
         self.assertEqual((fakes.lookup_calls, fakes.log_rows), (0, []))
 
+    def test_a_first_attempt_whose_service_failed_is_stopped_before_any_call(self):
+        failed = replace(attempt_fixture("no_answer", self.card_path), service_failed=True)
+        fakes = Fakes(self.card_path)
+        with self.assertRaisesRegex(DraftUnavailable, CARD):
+            curate(base_candidate(), failed, fakes.draft, fakes.mechanical_check, fakes.check_model,
+                   fakes.look_up, fakes.record)
+        self.assertEqual((fakes.lookup_calls, fakes.draft_calls, fakes.log_rows), (0, 0, []))
+
     def test_a_rewrite_from_another_bundle_is_not_checked(self):
         fakes = Fakes(self.card_path, checks=[(8,)])
         other = replace(attempt_fixture("rewritten", self.card_path), bundle_digest="sha256:" + "b" * 64)
@@ -323,6 +333,16 @@ class CommandLine(unittest.TestCase):
             self.assertTrue(approval_matches(outcome.card_path, outcome.approval))
         self.assertEqual((surplus.state, surplus.approval), ("surplus", None))
         self.assertTrue(Path(surplus.card_path).exists())
+
+    def assert_stopped(self, workshop, *parts):
+        """The run stopped for this reason, and no card was approved or discarded."""
+        status, out, err = workshop.run()
+        self.assertEqual((status, out), (2, ""))
+        for part in parts:
+            self.assertIn(part, err)
+        self.assertEqual((workshop.cards("rejected"), list(workshop.root.rglob("*.approval.json"))), ([], []))
+        log = workshop.root / "reports/checks.tsv"
+        self.assertNotIn("discard", log.read_text(encoding="utf-8") if log.exists() else "")
 
     def assert_nothing_signed(self, workshop, pending):
         self.assertEqual((workshop.cards(), workshop.cards("pending")), ([], list(pending)))
@@ -492,7 +512,7 @@ class CommandLine(unittest.TestCase):
         workshop.rewrites["arxiv:2401.00007"] = ""
         self.assertEqual(workshop.run()[:2], (1, "curate: 0 approved, 1 short\n"))
         self.assertEqual(workshop.cards("rejected"), ["2"])
-        for number, reason in ((2, "retraction:10.1/notice"), (7, "no answer (timeout)")):
+        for number, reason in ((2, "retraction:10.1/notice"), (7, "no answer (empty result)")):
             notes = workshop.path(number, ".notes.md", "rejected").read_text(encoding="utf-8")
             self.assertTrue(notes.startswith("state: rejected\n"))
             self.assertIn(reason, notes)
@@ -518,10 +538,55 @@ class CommandLine(unittest.TestCase):
         workshop.check_error = None
         self.assertEqual(workshop.run()[:2], (0, "curate: 6 approved, 0 short\n"))
 
+    def test_a_check_that_times_out_stops_the_run_and_costs_the_card_nothing(self):
+        for attempt in (1, 2):
+            with self.subTest(attempt=attempt):
+                workshop = six_card_workshop(self)
+                if attempt == 2:
+                    workshop.failing["arxiv_2401.00001.ron", 1] = (10,)
+                with patch.object(workshop, "check", timing_out(workshop.check, attempt)):
+                    for _ in range(2):  # however often it times out
+                        self.assert_stopped(workshop, CARD, "timed out", "no file has to be removed")
+                self.assertEqual(workshop.run()[:2], (0, "curate: 6 approved, 0 short\n"))
+                self.assertNotIn(("rewrite", CARD), workshop.calls)  # the recorded rewrite stands
+
+    def test_a_first_draft_whose_service_failed_stops_the_run_until_it_is_drafted_again(self):
+        for error in SERVICE_ERRORS:
+            with self.subTest(error):
+                workshop = six_card_workshop(self)
+                workshop.rows.append(dict(workshop.rows[0], id=SEVENTH, source_id="2401.00007"))
+                write_tsv(workshop.rows, workshop.candidates)
+                workshop.record_draft(SEVENTH, DraftResult(error=error, called=True, service_failed=True))
+                for _ in range(2):  # a rerun without the repair is stopped again
+                    self.assert_stopped(workshop, SEVENTH, error, "drafts/arxiv_2401.00007.1.*", "draft.py")
+                workshop.remove_attempt(SEVENTH, 1)
+                workshop.draft(SEVENTH, answer_for("weather"))
+                self.assertEqual(workshop.run()[:2], (0, "curate: 6 approved, 0 short\n"))
+                self.assertNotIn(("rewrite", SEVENTH), workshop.calls)
+
+    def test_a_rewrite_whose_service_failed_stops_the_run_and_stays_open(self):
+        for error in SERVICE_ERRORS:
+            with self.subTest(error):
+                workshop = six_card_workshop(self)
+                workshop.failing["arxiv_2401.00001.ron", 1] = (10,)
+                failed = DraftResult(error=error, called=True, service_failed=True)
+
+                def rewrite(card_id, findings):
+                    workshop.record_draft(card_id, failed, rewrite=True, findings=findings)
+
+                with patch.object(workshop, "rewrite", rewrite):
+                    for _ in range(2):
+                        self.assert_stopped(workshop, CARD, error, "drafts/arxiv_2401.00001.2.*",
+                                            "run the same command again")
+                workshop.remove_attempt(CARD, 2)
+                self.assertEqual(workshop.run()[:2], (0, "curate: 6 approved, 0 short\n"))
+                self.assertIn(("rewrite", CARD), workshop.calls)
+                self.assertNotIn(("check", "arxiv_2401.00001.ron", 1), workshop.calls)
+
     def test_a_rewrite_that_never_started_stops_the_run_and_keeps_the_card(self):
         workshop = six_card_workshop(self)
         workshop.failing["arxiv_2401.00001.ron", 1] = (10,)
-        unavailable = DraftResult(error="Codex or staging unavailable")
+        unavailable = DraftResult(error="Codex or staging unavailable", service_failed=True)
 
         def rewrite(card_id, findings):
             workshop.record_draft(card_id, unavailable, rewrite=True, findings=findings)
@@ -818,7 +883,8 @@ class LiveServices(unittest.TestCase):
                 rig = Rig(self, dict(streams, exit_code=exit_code))
                 budget, config = self.budgeted(rig)
                 status, out, err = self.run_with_wrapper(workshop, config)
-                self.assertEqual((status, out, err), (2, "", f"curate: {CARD}: {NO_WRAPPER_REPORT}\n"))
+                self.assertEqual((status, out), (2, ""))
+                self.assertTrue(err.startswith(f"curate: {CARD}: {NO_WRAPPER_REPORT}; "), err)
                 self.assertIsNotNone(rig.call())
                 self.assertEqual(workshop.calls, [("look up", CARD)])  # no rewrite and no second card
                 self.assertFalse((workshop.root / "reports/checks.tsv").exists())

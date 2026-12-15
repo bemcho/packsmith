@@ -15,7 +15,7 @@ from unittest.mock import Mock, patch
 
 from draft import (
     DraftSkipped, attribution, byline, contains_secret, draft_main, fact_keys, is_tmpfs, notes, parse_answer,
-    prompt, read_candidate, ron_str, run_attempt, secrets, send, skeleton, volatile_staging,
+    prompt, read_attempt, read_candidate, ron_str, run_attempt, secrets, send, skeleton, volatile_staging,
 )
 from harvest import write_tsv
 from sources import load_bundle, source_bundle
@@ -35,6 +35,11 @@ ANSWER = (FIXTURES / "draft_answer.json").read_text()
 
 def config():
     return tomllib.loads((ROOT / "config.toml").read_text())["draft"]
+
+
+def http_config():
+    return dict(config(), backend="http", service="http://127.0.0.1:8765/draft", model="requested-alias",
+                api_key_env=KEY_NAME, key_header="x-test-key")
 
 
 def cand():
@@ -161,6 +166,42 @@ class DraftTests(unittest.TestCase):
                 self.assertFalse((Path(root) / "drafts" / (STEM + ".1.txt")).exists())
                 self.assertTrue((Path(root) / "drafts" / (STEM + ".1.attempt.json")).exists())
 
+    def test_every_failure_of_the_drafting_service_says_so(self):
+        def raising(error):
+            return Mock(side_effect=error)
+
+        timed_out = subprocess.TimeoutExpired("codex", 600)
+        for name, run, error, called in (("exit", fake_codex(exit_code=1), "exit 1", True),
+                                         ("signal", fake_codex(exit_code=-9), "exit -9", True),
+                                         ("timeout", raising(timed_out), "timeout", True),
+                                         ("not installed", raising(FileNotFoundError("codex")),
+                                          "Codex or staging unavailable", False)):
+            with self.subTest("codex", name=name):
+                result = send(config(), "prompt", run=run)
+                self.assertEqual((result.service_failed, result.error, result.called), (True, error, called))
+        with (self.subTest("codex", name="answer lost"),
+              patch("draft.Path.read_bytes", raising(PermissionError("staging")))):
+            result = send(config(), "prompt", run=fake_codex())
+            self.assertEqual((result.service_failed, result.error, result.called),
+                             (True, "Codex or staging unavailable", True))
+        busy = HTTPError("http://127.0.0.1", 429, "busy", None, io.BytesIO())
+        for name, failure, error in (("quota", busy, "HTTP 429"), ("timeout", TimeoutError("slow"), "timeout"),
+                                     ("connection", ConnectionResetError("closed"),
+                                      "HTTP request or response failed")):
+            with self.subTest("http", name=name), patch("draft.http_open", raising(failure)):
+                with patch.dict(os.environ, {KEY_NAME: SENTINEL_KEY}):
+                    result = send(http_config(), "prompt")
+                self.assertEqual((result.service_failed, result.error, result.called), (True, error, True))
+
+    def test_the_attempt_records_whether_the_service_failed(self):
+        for name, run, failed in (("exit", fake_codex(exit_code=1), True), ("empty answer", fake_codex(""), False),
+                                  ("unreadable answer", fake_codex("no JSON"), False),
+                                  ("drafted", fake_codex(), False)):
+            with self.subTest(name), TemporaryDirectory() as root:
+                cli(root, run)
+                self.assertIs(read_attempt(Path(root) / "drafts", CARD, 1).service_failed, failed)
+                self.assertIs(attempt_data(root)["service_failed"], failed)
+
     def test_codex_records_the_requested_model_marked_as_requested(self):
         # The real event stream names no served model, so the label is the `-m` value we passed.
         self.assertNotIn("model", CODEX_EVENTS)
@@ -186,8 +227,7 @@ class DraftTests(unittest.TestCase):
 
     def test_the_key_never_reaches_disk_or_output(self):
         captured = []
-        cfg = dict(config(), backend="http", service="http://127.0.0.1:8765/draft",
-                   model="requested-alias", api_key_env=KEY_NAME, key_header="x-test-key")
+        cfg = http_config()
         for mode in ("safe", "ok_echo_key", "401_echo_key", "timeout"):
             def fake_open(request, timeout):
                 captured.append(request)

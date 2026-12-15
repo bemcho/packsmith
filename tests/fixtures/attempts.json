@@ -9,7 +9,7 @@
     "card_id": "arxiv:2401.00001", "attempt": 1,
     "bundle_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "response_path": null, "card_path": null,
-    "model": null, "error": "discarded: no answer (timeout)", "draft_runs": 1
+    "model": null, "error": "discarded: no answer (empty result)", "draft_runs": 1
   },
   "source_failure": {
     "card_id": "arxiv:2401.00001", "attempt": 1, "bundle_digest": null,
@@ -26,6 +26,6 @@
     "card_id": "arxiv:2401.00001", "attempt": 2,
     "bundle_digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
     "response_path": null, "card_path": null,
-    "model": null, "error": "discarded: no answer (exit 1)", "draft_runs": 1
+    "model": null, "error": "discarded: no answer (empty result)", "draft_runs": 1
   }
 }

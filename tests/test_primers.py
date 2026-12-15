@@ -21,12 +21,12 @@ from draft import DraftResult
 from primer_card import mention_findings, parse_primer_answer, primer_card, primer_findings
 from primer_work import (
     MIN_EXPLAINING_FACTS, TOPICS, InsufficientEvidence, RecordedSourcesInvalid, VerifiedTextUnreadable, primer_bundle,
-    read_recorded_sources, read_works, work_row,
+    read_recorded_sources, read_works, supported_works, work_row,
 )
 from primers import CHOICE_PROMPT_PATH, EVIDENCE_LABELS, ChoiceUnavailable, parse_choice, primers_main
 from selection import read_profile
 from sources import NotFound, RedirectRefused, SourceClient, TransportFailed, load_bundle
-from tests.curation_support import DAY, LOOKED_UP, ROOT, six_card_workshop
+from tests.curation_support import DAY, LOOKED_UP, ROOT, six_card_workshop, timing_out
 from tests.primer_support import (
     ANSWERS, BELL, DUST, GASES, LIGHTNING, PD_TEXT, PD_TEXT_URL, SOURCES, SPARE_BELL, THIN_BELL, TIDES,
     VERIFIED_TEXT, FakeWeb, PrimerWorkshop, fixture_work, topic_of,
@@ -99,6 +99,24 @@ class Evidence(unittest.TestCase):
         self.assertIn("address", bundle.licence_evidence["fallback"])
         with self.assertRaises(InsufficientEvidence):
             primer_bundle(fake_work("verified_pd"), gone)
+
+    def test_a_work_that_falls_back_from_its_verified_text_to_facts_is_logged(self):
+        def gone(url):
+            raise NotFound("HTTP 404")
+
+        verified = replace(fake_work("facts_only"), source=fake_work("verified_pd").source)
+        with self.assertLogs("primer_work", "WARNING") as logged:
+            supported = supported_works([verified], gone)
+        self.assertEqual([entry.bundle.mode for entry in supported], ["facts-only"])
+        self.assertEqual([record.getMessage() for record in logged.records],
+                         [f"PLA-1b: {BELL} falls back to Wikidata facts alone (the verified text is no longer "
+                          "at its address)"])
+
+    def test_a_work_that_never_had_a_verified_text_is_no_fallback(self):
+        unverified = fake_work("unlicensed_scan_insufficient_facts").source
+        works = [fake_work("facts_only"), replace(fake_work("facts_only"), source=unverified)]
+        with self.assertNoLogs("primer_work"):
+            self.assertEqual(len(supported_works(works, FakeWeb())), 2)
 
     def test_a_verified_text_that_its_server_does_not_give_is_an_outage_even_beside_enough_facts(self):
         work = replace(fake_work("facts_only"), source=fake_work("verified_pd").source)
@@ -341,8 +359,22 @@ class CardText(unittest.TestCase):
         candidate = work_row(fake_work("verified_pd"))  # beside "The Count"
         self.answer["part_a"]["matters"] = "The count of tides matters."
         self.assertEqual(mention_findings(candidate, self.answer), [])
-        self.answer["part_a"]["matters"] = "The Count matters."
-        self.assertRegex(mention_findings(candidate, self.answer)[0], "'The Count'")
+
+    def test_a_founding_name_is_found_with_its_article_in_either_case(self):
+        beside_the_count, beside_another = (work_row(fake_work(case)) for case in ("verified_pd", "facts_only"))
+        for text, mention in (("The Count matters.", "The Count"),
+                              ("Like the Count, the machine adds up tides.", "the Count")):
+            with self.subTest(text, beside="its own card"):
+                self.answer["part_a"]["matters"] = text
+                self.assertEqual(mention_findings(beside_the_count, self.answer),
+                                 [f"the text names the Founding card it stands beside: '{mention}'"])
+            with self.subTest(text, beside="another card"):
+                self.assertEqual(mention_findings(beside_another, self.answer),
+                                 [f"the text uses the fictional name '{mention}'"])
+        for ordinary in ("the count of tides", "The count of tides", "THE COUNT", "breathe Count"):
+            with self.subTest(ordinary):
+                self.answer["part_a"]["matters"] = ordinary
+                self.assertEqual(mention_findings(beside_the_count, self.answer), [])
 
 
 class FivePrimers(unittest.TestCase):
@@ -471,7 +503,7 @@ class ChoosingWorks(unittest.TestCase):
 
     def test_a_recorded_choice_whose_evidence_became_thin_is_not_discarded(self):
         workshop = PrimerWorkshop(self)
-        workshop.draft_result = DraftResult(error="Codex or staging unavailable")
+        workshop.draft_result = DraftResult(error="Codex or staging unavailable", service_failed=True)
         workshop.run()
         workshop.remove_attempt(TIDES)
         workshop.draft_result = None
@@ -615,7 +647,7 @@ class ShortRound(unittest.TestCase):
 class Stops(unittest.TestCase):
     """A fault of the workshop or a service stops the run; it is never charged to a work."""
 
-    def assert_stopped_then_finished(self, workshop, *parts):
+    def assert_stopped(self, workshop, *parts):
         out = workshop.run()
         self.assertEqual((out.status, out.stdout), (2, ""))
         for part in parts:
@@ -634,7 +666,7 @@ class Stops(unittest.TestCase):
                 workshop = PrimerWorkshop(self)
                 workshop.web.searches["diving"] = [SPARE_BELL]
                 workshop.web.down = lambda url: len(workshop.web.urls) > number
-                self.assert_stopped_then_finished(workshop)
+                self.assert_stopped(workshop)
                 workshop.web.down = lambda url: False
                 self.assertEqual(workshop.run().stdout, "primers: 5 approved, 0 short\n")
                 self.assertEqual(workshop.snapshot(), complete.snapshot())
@@ -645,7 +677,7 @@ class Stops(unittest.TestCase):
             with self.subTest(name):
                 workshop = PrimerWorkshop(self)
                 workshop.web.texts[PD_TEXT_URL] = reply
-                self.assert_stopped_then_finished(workshop, f"primer:{TIDES}", "no work was judged")
+                self.assert_stopped(workshop, f"primer:{TIDES}", "no work was judged")
                 self.assertEqual((workshop.calls, workshop.log(), workshop.traces(TIDES)), ([], [], []))
                 workshop.web.texts[PD_TEXT_URL] = PD_TEXT.encode("utf-8")
                 self.assertEqual(workshop.run().stdout, "primers: 5 approved, 0 short\n")
@@ -654,9 +686,9 @@ class Stops(unittest.TestCase):
         for error in ("exit 1", "timeout", "HTTP 429"):
             with self.subTest(error):
                 workshop = PrimerWorkshop(self)
-                workshop.draft_result = DraftResult(error=error, called=True)
+                workshop.draft_result = DraftResult(error=error, called=True, service_failed=True)
                 for _ in range(2):  # a rerun without the repair is stopped again
-                    self.assert_stopped_then_finished(workshop, f"primer:{TIDES}", error, f"drafts/primer_{TIDES}.1.*")
+                    self.assert_stopped(workshop, f"primer:{TIDES}", error, f"drafts/primer_{TIDES}.1.*")
                     self.assertEqual(workshop.log(), [])
                 workshop.remove_attempt(TIDES)
                 workshop.draft_result = None
@@ -666,7 +698,7 @@ class Stops(unittest.TestCase):
     def test_a_drafting_service_that_fails_during_the_rewrite_leaves_the_rewrite_open(self):
         workshop = PrimerWorkshop(self)
         workshop.failing[BELL, 1] = (10,)
-        workshop.rewrite_result = DraftResult(error="exit 1", called=True)
+        workshop.rewrite_result = DraftResult(error="exit 1", called=True, service_failed=True)
         for _ in range(2):
             out = workshop.run()
             self.assertEqual((out.status, workshop.cards("rejected")), (2, []))
@@ -676,6 +708,21 @@ class Stops(unittest.TestCase):
         workshop.rewrite_result = None
         self.assertEqual(workshop.run().stdout, "primers: 5 approved, 0 short\n")
         self.assertEqual(workshop.model_calls(BELL), ["rewrite", "check"])
+
+    def test_a_check_that_times_out_costs_a_work_no_attempt(self):
+        for attempt in (1, 2):
+            with self.subTest(attempt=attempt):
+                workshop = PrimerWorkshop(self)
+                if attempt == 2:
+                    workshop.failing[TIDES, 1] = (10,)
+                with patch.object(workshop, "check", timing_out(workshop.check, attempt)):
+                    for _ in range(2):  # however often it times out
+                        out = workshop.run()
+                        self.assertEqual((out.status, workshop.cards("rejected")), (2, []))
+                        self.assertRegex(out.stderr, f"primer:{TIDES}: .*timed out.*no file has to be removed")
+                        self.assertFalse(any("discard" in row for row in workshop.log()))
+                self.assertEqual(workshop.run().stdout, "primers: 5 approved, 0 short\n")
+                self.assertEqual(workshop.model_calls(TIDES), ["check"])  # the recorded drafts stand
 
     def test_an_empty_answer_still_counts_against_the_work(self):
         workshop = PrimerWorkshop(self)
@@ -687,16 +734,16 @@ class Stops(unittest.TestCase):
         for damaged in ('{"card_id": ', '{"unexpected": 1}', "[1]"):
             with self.subTest(damaged):
                 workshop = PrimerWorkshop(self)
-                workshop.draft_result = DraftResult(error="exit 1", called=True)
+                workshop.draft_result = DraftResult(error="exit 1", called=True, service_failed=True)
                 workshop.run()
                 (workshop.root / f"drafts/primer_{TIDES}.1.attempt.json").write_text(damaged, encoding="utf-8")
-                self.assert_stopped_then_finished(workshop, f"primer_{TIDES}.1.attempt.json: not an attempt record")
+                self.assert_stopped(workshop, f"primer_{TIDES}.1.attempt.json: not an attempt record")
 
     def test_a_crossref_outage_names_the_card_and_the_command(self):
         workshop = PrimerWorkshop(self)
         workshop.web.searches["diving"] = [SPARE_BELL]
         workshop.web.down = lambda url: "crossref" in url
-        self.assert_stopped_then_finished(workshop, f"primer:{SPARE_BELL}", "primers.py")
+        self.assert_stopped(workshop, f"primer:{SPARE_BELL}", "primers.py")
 
     def test_a_primer_whose_look_up_is_never_answered_can_be_set_aside(self):
         """The steps README section 14 gives for it."""
@@ -719,7 +766,7 @@ class Stops(unittest.TestCase):
         workshop = PrimerWorkshop(self)
         with patch("draft.prepared_bundle", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
             workshop.run()
-        self.assert_stopped_then_finished(workshop, f"primer:{TIDES}", f"drafts/primer_{TIDES}.1.*", "primers.py")
+        self.assert_stopped(workshop, f"primer:{TIDES}", f"drafts/primer_{TIDES}.1.*", "primers.py")
         workshop.remove_attempt(TIDES)
         self.assertEqual(workshop.run().stdout, "primers: 5 approved, 0 short\n")
         self.assertEqual(workshop.model_calls(TIDES), ["draft", "check"])
@@ -742,16 +789,16 @@ class Stops(unittest.TestCase):
     def test_public_domain_text_waits_for_the_data_use_confirmation(self):
         workshop = PrimerWorkshop(self)
         del workshop.config["draft"]["openai_data_use"]
-        self.assert_stopped_then_finished(workshop, "openai_data_use")
+        self.assert_stopped(workshop, "openai_data_use")
         self.assertEqual([call[0] for call in workshop.calls], ["choose"])
         workshop.config["draft"]["openai_data_use"] = "licensed-material"
         self.assertEqual(workshop.run().stdout, "primers: 5 approved, 0 short\n")
 
     def test_a_first_draft_that_never_started_stops_the_run(self):
         workshop = PrimerWorkshop(self)
-        workshop.draft_result = DraftResult(error="Codex or staging unavailable")
+        workshop.draft_result = DraftResult(error="Codex or staging unavailable", service_failed=True)
         for _ in range(2):  # a rerun without the repair is stopped again
-            self.assert_stopped_then_finished(workshop, f"primer:{TIDES}", f"drafts/primer_{TIDES}.1.*")
+            self.assert_stopped(workshop, f"primer:{TIDES}", f"drafts/primer_{TIDES}.1.*")
         workshop.remove_attempt(TIDES)
         workshop.draft_result = None
         self.assertEqual(workshop.run().stdout, "primers: 5 approved, 0 short\n")
@@ -759,12 +806,12 @@ class Stops(unittest.TestCase):
 
     def test_a_recorded_choice_that_became_unusable_before_its_draft_names_the_row_to_remove(self):
         workshop = PrimerWorkshop(self)
-        workshop.draft_result = DraftResult(error="Codex or staging unavailable")
+        workshop.draft_result = DraftResult(error="Codex or staging unavailable", service_failed=True)
         workshop.run()
         workshop.remove_attempt(TIDES)
         workshop.draft_result = None
         del workshop.web.entities[TIDES]["claims"]["P577"]
-        self.assert_stopped_then_finished(workshop, f"primer:{TIDES}", "primers.tsv")
+        self.assert_stopped(workshop, f"primer:{TIDES}", "primers.tsv")
         self.assertEqual(workshop.calls, [])
 
     def test_a_signed_primer_without_its_row_is_never_paid_for_again(self):
