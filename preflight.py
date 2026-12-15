@@ -10,7 +10,7 @@ import tomllib
 
 from check import (CheckFailed, check_settings, child_env, require_hardened_claude,
                    run_in_own_group, stage_run)
-from draft import backend_error, volatile_staging
+from draft import backend_error, data_use_confirmed, volatile_staging
 
 
 def verify(config, initialize=False):
@@ -18,7 +18,7 @@ def verify(config, initialize=False):
     if not isinstance(contact, str) or "@" not in contact or len(contact.split()) != 1:
         raise CheckFailed("set a team contact")
     draft = config["draft"]
-    if draft.get("openai_data_use") != "licensed-material":
+    if not data_use_confirmed(draft):
         raise CheckFailed("record owner approval for eligible material")
     if draft.get("backend") != "codex" or backend_error(draft, ()):
         raise CheckFailed("invalid Codex configuration")

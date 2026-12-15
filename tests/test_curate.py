@@ -17,14 +17,13 @@ from check import (
     BUDGET_EXHAUSTED, FINAL_FINDINGS, NEVER_LAUNCHED, NO_WRAPPER_REPORT, card_digest, read_card,
     signed_card_digest,
 )
-from curate import (
-    DraftUnavailable, FieldRun, LookupUnavailable, MechanicalCheckUnavailable, PacksmithCheck, curate,
-    curate_main, default_game, only_run, parse_args,
-)
+from curate import FieldRun, curate_main, parse_args
 from curation_files import write_json
+from curation_run import only_run
 from draft import INTERRUPTED, DraftAttempt, DraftResult
 from harvest import write_tsv
 import measures
+from one_rewrite import DraftUnavailable, LookupUnavailable, MechanicalCheckUnavailable, curate
 from retraction import (
     FETCH_FAILED, INCOMPLETE, MALFORMED, NOT_HELD, OTHER_WORK, RetractionResult, retraction,
 )
@@ -35,6 +34,7 @@ from tests.curation_support import (
     base_candidate, check_result, load_fixture, six_card_workshop, unsigned_card_text,
 )
 from tests.test_check import Rig
+from workshop_services import PacksmithCheck, default_game
 
 SENTINEL = "sentinel-curate-key/test+42"
 TASK_7_APPROVAL_KEYS = {
@@ -606,7 +606,7 @@ class CommandLine(unittest.TestCase):
                 raise OSError("disk full")
             write_json(path, value)
 
-        with patch("curate.write_json", failing_write):
+        with patch("curation_run.write_json", failing_write):
             self.assertEqual(workshop.run()[:2], (2, ""))
         self.assertEqual((workshop.cards(), workshop.cards("pending")), (list("123"), list("456")))
         self.assertEqual(workshop.run(), (0, "curate: 6 approved, 0 short\n", ""))
@@ -765,7 +765,7 @@ class LiveServices(unittest.TestCase):
     def test_a_missing_cap_is_refused_before_any_request_or_write(self):
         workshop = six_card_workshop(self)
         before = workshop.snapshot()
-        with patch("curate.urlopen_fetch") as fetch:
+        with patch("workshop_services.urlopen_fetch") as fetch:
             status, out, err = self.run_live(workshop, self.config())
         fetch.assert_not_called()
         self.assertEqual((status, out), (2, ""))
@@ -787,9 +787,10 @@ class LiveServices(unittest.TestCase):
             self.assertTrue(options["rewrite"])
             workshop.rewrite(card_id, options["findings"])
 
-        with (patch("curate.urlopen_fetch"), patch("curate.check_card", check),
-              patch("curate.run_attempt", rewrite), patch("curate.PacksmithCheck.findings", return_value=()),
-              patch("curate.retraction", lambda candidate, fetch, today: workshop.look_up(candidate))):
+        with (patch("workshop_services.urlopen_fetch"), patch("workshop_services.check_card", check),
+              patch("workshop_services.run_attempt", rewrite),
+              patch("workshop_services.PacksmithCheck.findings", return_value=()),
+              patch("workshop_services.retraction", lambda candidate, fetch, today: workshop.look_up(candidate))):
             self.assertEqual(self.run_live(workshop, config), (0, "curate: 6 approved, 0 short\n", ""))
         self.assertTrue(any(finding.startswith("checklist 10: ") for finding in workshop.findings))
 
@@ -799,9 +800,9 @@ class LiveServices(unittest.TestCase):
             workshop.rewrite(card_id, options["findings"])
 
         workshop.calls.clear()
-        with (patch("curate.urlopen_fetch"), patch("curate.run_attempt", rewrite),
-              patch("curate.PacksmithCheck.findings", return_value=()),
-              patch("curate.retraction", lambda candidate, fetch, today: workshop.look_up(candidate))):
+        with (patch("workshop_services.urlopen_fetch"), patch("workshop_services.run_attempt", rewrite),
+              patch("workshop_services.PacksmithCheck.findings", return_value=()),
+              patch("workshop_services.retraction", lambda candidate, fetch, today: workshop.look_up(candidate))):
             return self.run_live(workshop, config)
 
     def budgeted(self, rig):

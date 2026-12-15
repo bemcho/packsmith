@@ -119,7 +119,7 @@ The result's `model` is the one entry of the report's `modelUsage`, never the la
 
 Sentence coverage: the model numbers the sentences of `known`, `found` and `matters` itself. Python requires each field to be numbered 1 to n once each, and each row to be `supported`, or `partly` with the limits kept. It does not count sentences: the only counter is the game's `af_cards::text::sentences` (one sentence rule), so `packsmith build` is what refuses a sidecar that omits a trailing sentence.
 
-**`retraction.py`.** `retraction(candidate, fetch, today)` returns the Task 7 `RetractionResult` (`.to_dict()` for the sidecar). `fetch(url)` returns the body or raises; passing `SourceClient.get` gives the harvest's pacing and retries. For an arXiv record it reads the harvested `withdrawn` flag; with a DOI it asks Crossref twice (`works/<doi>` for `updated-by`, and `works?filter=updates:<doi>` for the reverse view) and requires the two to agree after normalizing each notice to `<type>:<doi>`. Any notice (correction, expression of concern, retraction, withdrawal or any other type), a disagreement, a failed or malformed reply or an incomplete notice list is not clean. `.unanswered` is true when Crossref gave no usable answer (transport failure after the retries, malformed reply, wrong work, incomplete list) and no notice was seen: that says nothing about the card. A valid notice in a list that is partly malformed or incomplete was seen, so it still rejects the card. Both Crossref views are always requested. `date` is set only for a clean, evidenced look-up, and `today` must be a real `YYYY-MM-DD` date. A record with neither an arXiv source nor a DOI (for example a Primer whose source has no DOI) has nothing to look up and is not clean; that case is for the owner to settle in Task 14. A DOI that Crossref does not hold (HTTP 404 or 410 for the work while the reverse view answers, as for another registration agency) is an answer: the look-up is not clean, and there is no arXiv-only pass.
+**`retraction.py`.** `retraction(candidate, fetch, today)` returns the Task 7 `RetractionResult` (`.to_dict()` for the sidecar). `fetch(url)` returns the body or raises; passing `SourceClient.get` gives the harvest's pacing and retries. For an arXiv record it reads the harvested `withdrawn` flag; with a DOI it asks Crossref twice (`works/<doi>` for `updated-by`, and `works?filter=updates:<doi>` for the reverse view) and requires the two to agree after normalizing each notice to `<type>:<doi>`. Any notice (correction, expression of concern, retraction, withdrawal or any other type), a disagreement, a failed or malformed reply or an incomplete notice list is not clean. `.unanswered` is true when Crossref gave no usable answer (transport failure after the retries, malformed reply, wrong work, incomplete list) and no notice was seen: that says nothing about the card. A valid notice in a list that is partly malformed or incomplete was seen, so it still rejects the card. Both Crossref views are always requested. `date` is set only for a clean, evidenced look-up, and `today` must be a real `YYYY-MM-DD` date. A record with neither an arXiv source nor a DOI has nothing to look up and is not clean. A Primer goes through `item_retraction(candidate, fetch, today)` instead: it asks the work's own Wikidata item for a listed correction or retraction, and Crossref as well when the item has a DOI (section 14). A DOI that Crossref does not hold (HTTP 404 or 410 for the work while the reverse view answers, as for another registration agency) is an answer: the look-up is not clean, and there is no arXiv-only pass.
 
 ### 13. Curate the six tier-2 cards
 
@@ -154,7 +154,16 @@ To take the card up again, restore the `shortlist` value; the next run moves its
 
 Each card keeps its look-up and reviews in `<file>.evidence.json`, so a rerun repeats no check and adds no row to `reports/checks.tsv`. A run stops, and charges no card for it, when the check could not start (no cap, an exhausted budget, a missing tool, or a wrapper that failed without a report, such as a bad key file or a reached monthly limit), Crossref gave no usable answer, the recorded rewrite has no model run (`draft_runs` is 0), the first attempt was interrupted before its source was read, `packsmith check` gave no verdict, or a signed card no longer matches its approval. For the two draft cases the message names the attempt files to remove before the next run, and for a rewrite also `<file>.ron.2.bak`: if that backup is there, it is the first draft, so delete `<file>.ron` and rename the backup to it. A check refused before launch over a secret or an unreadable prompt does count against the card, and is logged with `check_called` `no` and cost `0`. So does a check that failed with a wrapper report, such as a revoked key or an account without credit (see `todo-issues.md`).
 
-`curate.py` holds the one-rewrite rule, the run, the live services and the command. Other scripts import the parts they share from three helpers that print nothing, never from the command: `approval.py` (stamping the look-up date, signing, the approval sidecar and `approval_matches`), `selection.py` (card profiles, each field's full pack and ratios, and `choose`) and `curation_files.py` (card folders, notes, `checks.tsv` rows and the evidence file).
+`curate.py` holds only what is special to the six tier-2 cards, and the command. The parts every curation command shares are in helpers that print nothing, and no script imports them from a command:
+
+- `one_rewrite.py`: the one-rewrite rule and each attempt's `checks.tsv` row;
+- `curation_run.py`: judging a card from its recorded draft, holding it in `pending/`, signing a set together, and the lock against a second run;
+- `workshop_services.py`: the live drafter, checkers and look-up, the `packsmith check` adapter and the common options;
+- `approval.py`: stamping the look-up date, signing, the approval sidecar and `approval_matches`;
+- `selection.py`: card profiles, each field's full pack and ratios, and `choose`;
+- `curation_files.py`: card folders, notes, `checks.tsv` and the evidence file.
+
+`draft.py` records every attempt. A `CardForm` holds what differs between kinds of cards: the prompt, the source, the answer's shape and the card text.
 
 ### 14. Draft and check the five Primers
 
@@ -162,6 +171,38 @@ Each card keeps its look-up and reviews in `<file>.evidence.json`, so a rerun re
 python3 primers.py --game "$GAME"
 cargo run --quiet --message-format=short --manifest-path "$GAME/Cargo.toml" -p af_packsmith -- check cards-src --data "$GAME/data"
 ```
+
+Add `--config "$profile"` for a live run. `--game` and `--root` work as in section 13. `--candidates` (default `candidates/primers.tsv`) is the table of works taken up so far, which the run writes itself. `--sources` (default `tables/primer_sources.json`) holds the recorded public-domain sources.
+
+A Primer is a tier-1 card about a real classic that stands beside a Founding card. It has no uses, bridge, common use, DOI or abstract. The full set is the five topics in `TOPICS` (`primer_work.py`), each with its Founding card, its fixed tag and its search words.
+
+**Choosing a work.** For each topic without a passing Primer, the run searches Wikidata and reads the items it finds by script. It leaves out a work that lists a correction or retraction, that lacks a title, author, year or venue (for a book without a "published in" statement the venue is its publisher), or that its record does not show to be in the public domain by age: published more than 95 years ago, and every author dead for more than 70. It also leaves out, for now, a work whose evidence is too thin (see below). The drafting model is told of each work left whether it has verified text or Wikidata facts only, chooses among them and puts them in order; the run drafts the first. The model returns ids only; every fact on a card comes from the item.
+
+**Evidence.** `primer_bundle(work, fetch)` builds the one `SourceBundle` that the drafter and the independent checker both see. It is saved as `source-bundles/<digest>.json`.
+
+- `public-domain`: the text of a verified scan or transcription, with its recorded basis and date. It may be sent to the drafting service only when `[draft].openai_data_use = "licensed-material"` is set; without it the run stops.
+- `facts-only`: the credited Wikidata facts (CC0) that say what the work is about, uses or explains. At least four facts about different described subjects are needed, one for each sentence a card must have.
+
+A work with neither is not offered to the model and nothing is recorded about it, so it is not a discard. The run names it on standard error as left out for now. Verify and record a text for it, and the next run offers it.
+
+To record a verified text, add its item to `tables/primer_sources.json`:
+
+```json
+{"Q…": {"work": "title and edition", "page_url": "https://…", "text_url": "https://…", "licence": "PD-old",
+        "basis": "why it is in the public domain", "verified_on": "YYYY-MM-DD", "text_sha256": "…"}}
+```
+
+`text_sha256` is the digest of the exact bytes at `text_url`, which must be UTF-8 text; other text stops the run and names the item. Set `licence`, `basis`, `verified_on` and `text_sha256` to `null` for a scan that is known but not verified: its text is then never requested. A half-filled record stops the run. If the server says that the text is gone (HTTP 404 or 410), the work counts as one without a verified text. Any other reply than the verified bytes (a timeout, a server error, a redirect, a maintenance page) stops the run, names the work and discards nothing. If the text has moved or changed for good, verify and record it again, or set its four verification fields to `null`.
+
+**Checking.** A Primer goes through the same retraction look-up, mechanical step, independent check and single rewrite as the cards of section 13. The mechanical step also refuses a number, in digits or words, that is not in the evidence, a quote that is not there as at least three whole words, a sentence without an evidence row, and any mention of the Founding card or the world of the game. In the approval, only findings 15, 19, 20 and 23 are not applicable.
+
+**Signing.** Nothing is signed until all five topics have a passing Primer (owner, 2026-12-15). Passing Primers wait in `cards-src/PLA/pending/`, and the run that fills the last topic signs the five together. It prints `primers: N approved, M short` and exits 0 when all five are signed, 1 when a topic is short and 2 when the run had to stop. `approved` counts signed cards only, so four passing Primers give `primers: 0 approved, 1 short`, and standard error names the short topic.
+
+A run takes up at most one new work per topic. If that work is discarded, run the command again: it offers the model the works not yet tried. If no work is left, verify a public-domain text for one, or add search words for the topic.
+
+**When a run stops.** An outage of Wikidata, Crossref or a text's server stops the run and discards nothing, like the other service faults of section 13. So does a drafting service that fails during a draft or a rewrite (an exhausted Codex quota, a lost login, a timeout): unlike a tier-2 card, a Primer loses no attempt for it. Run the same command again. If a message names files in `drafts/` to remove, remove them first; the run then drafts the same work again. To set aside a Primer whose look-up is never answered or whose draft times out every time, remove its row from `candidates/primers.tsv` and move its files from `cards-src/PLA/` to `cards-src/PLA/rejected/`. Its draft attempt stays on record, so it is not offered again.
+
+Three more helpers belong to the Primers: `wikidata.py` reads items and searches, `primer_work.py` holds the topics, works and evidence, and `primer_card.py` the answer's shape, the fact guard and the card text.
 
 ### 15. Build and verify the pack
 

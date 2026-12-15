@@ -1,7 +1,8 @@
 """Look up from scripts alone whether a source was corrected, doubted, retracted or withdrawn.
 
 An imported helper: `retraction(candidate, fetch, today)` returns a `RetractionResult` and prints
-nothing; the calling script reports. `fetch(url)` returns the response body (bytes or text) or
+nothing; the calling script reports. `item_retraction` does the same for a Primer, whose own record is
+its Wikidata item. `fetch(url)` returns the response body (bytes or text) or
 raises; pass `SourceClient.get` to get the workshop's pacing and retries.
 """
 
@@ -15,6 +16,7 @@ from urllib.parse import quote, urlencode
 from draft import contains_secret, secrets
 from harvest import iso_date
 from sources import ARXIV_ID, NotFound, SourceUnavailable
+from wikidata import WikidataUnavailable, items, listed_notices
 
 
 CROSSREF_WORKS = "https://api.crossref.org/works"
@@ -36,8 +38,10 @@ OTHER_WORK = "Crossref reply names another work"
 INCOMPLETE = "Crossref notice list is incomplete"
 DISAGREEMENT = "Crossref lookups disagree"
 UNSAFE = "lookup result is not safe to keep"
-# Crossref is at fault, not the source: such a look-up says nothing about the card.
-NO_ANSWER = frozenset({FETCH_FAILED, MALFORMED, OTHER_WORK, INCOMPLETE})
+ITEM_FETCH_FAILED = "Wikidata item lookup failed"
+ITEM_NOT_HELD = "Wikidata does not hold this item"
+# The service is at fault, not the source: such a look-up says nothing about the card.
+NO_ANSWER = frozenset({FETCH_FAILED, MALFORMED, OTHER_WORK, INCOMPLETE, ITEM_FETCH_FAILED})
 
 
 class LookupFailed(Exception):
@@ -68,7 +72,7 @@ class RetractionResult:
 
     @property
     def unanswered(self):
-        """True when Crossref gave no usable answer; a notice that was seen is an answer."""
+        """True when the service gave no usable answer; a notice that was seen is an answer."""
         return not self.notices and self.error in NO_ANSWER
 
     def to_dict(self):
@@ -232,6 +236,18 @@ def doi_lookup(candidate, fetch):
     return crossref_lookup(doi, fetch)
 
 
+def item_lookup(candidate, fetch):
+    """The corrections and retractions that the work's own Wikidata item states."""
+    item_id = candidate["source_id"]
+    try:
+        item = items([item_id], fetch).get(item_id)
+    except WikidataUnavailable:
+        return Lookup(error=ITEM_FETCH_FAILED)
+    if item is None:
+        return Lookup(error=ITEM_NOT_HELD)
+    return Lookup((f"wikidata:{item_id}",), frozenset(listed_notices(item)))
+
+
 def record_lookups(candidate, fetch):
     """Every look-up that applies to this record; an arXiv record or a DOI is needed."""
     lookups = []
@@ -252,12 +268,30 @@ def combined(lookups, today):
                             errors[0] if errors else None)
 
 
-def retraction(candidate, fetch, today):
-    """Look the candidate up; `today` (YYYY-MM-DD) is recorded only for a clean look-up."""
-    if not is_date(today):
-        raise ValueError("today must be a calendar date written YYYY-MM-DD")
-    result = combined(record_lookups(candidate, fetch), today)
+def dated_result(lookups, today):
+    """The safe result of these look-ups; `today` (YYYY-MM-DD) is recorded only for a clean one."""
+    result = combined(lookups, today)
     sensitive = secrets({})
     if any(contains_secret(text, sensitive) for text in (*result.notices, *result.evidence)):
         return WITHHELD
     return result
+
+
+def require_date(today):
+    if not is_date(today):
+        raise ValueError("today must be a calendar date written YYYY-MM-DD")
+
+
+def retraction(candidate, fetch, today):
+    """Look up an arXiv record, a DOI or both."""
+    require_date(today)
+    return dated_result(record_lookups(candidate, fetch), today)
+
+
+def item_retraction(candidate, fetch, today):
+    """Look up a Primer's Wikidata item, and its DOI where the item has one."""
+    require_date(today)
+    lookups = [item_lookup(candidate, fetch)]
+    if candidate["doi"]:
+        lookups.append(doi_lookup(candidate, fetch))
+    return dated_result(lookups, today)
