@@ -163,7 +163,7 @@ Each card keeps its look-up and reviews in `<file>.evidence.json`, so a rerun re
 - `selection.py`: card profiles, each field's full pack and ratios, and `choose`;
 - `curation_files.py`: card folders, notes, `checks.tsv` and the evidence file.
 
-`draft.py` records every attempt. A `CardForm` holds what differs between kinds of cards: the prompt, the source, the answer's shape and the card text.
+`draft.py` records every attempt. Its `service_failed` is true when the drafting service, not the answer, failed: a nonzero Codex exit (an exhausted quota or a lost login), an HTTP error, a timeout, a broken connection, or no Codex or private staging. A `CardForm` holds what differs between kinds of cards: the prompt, the source, the answer's shape and the card text.
 
 ### 14. Draft and check the five Primers
 

@@ -503,7 +503,7 @@ class ChoosingWorks(unittest.TestCase):
 
     def test_a_recorded_choice_whose_evidence_became_thin_is_not_discarded(self):
         workshop = PrimerWorkshop(self)
-        workshop.draft_result = DraftResult(error="Codex or staging unavailable")
+        workshop.draft_result = DraftResult(error="Codex or staging unavailable", service_failed=True)
         workshop.run()
         workshop.remove_attempt(TIDES)
         workshop.draft_result = None
@@ -686,7 +686,7 @@ class Stops(unittest.TestCase):
         for error in ("exit 1", "timeout", "HTTP 429"):
             with self.subTest(error):
                 workshop = PrimerWorkshop(self)
-                workshop.draft_result = DraftResult(error=error, called=True)
+                workshop.draft_result = DraftResult(error=error, called=True, service_failed=True)
                 for _ in range(2):  # a rerun without the repair is stopped again
                     self.assert_stopped(workshop, f"primer:{TIDES}", error, f"drafts/primer_{TIDES}.1.*")
                     self.assertEqual(workshop.log(), [])
@@ -698,7 +698,7 @@ class Stops(unittest.TestCase):
     def test_a_drafting_service_that_fails_during_the_rewrite_leaves_the_rewrite_open(self):
         workshop = PrimerWorkshop(self)
         workshop.failing[BELL, 1] = (10,)
-        workshop.rewrite_result = DraftResult(error="exit 1", called=True)
+        workshop.rewrite_result = DraftResult(error="exit 1", called=True, service_failed=True)
         for _ in range(2):
             out = workshop.run()
             self.assertEqual((out.status, workshop.cards("rejected")), (2, []))
@@ -719,7 +719,7 @@ class Stops(unittest.TestCase):
         for damaged in ('{"card_id": ', '{"unexpected": 1}', "[1]"):
             with self.subTest(damaged):
                 workshop = PrimerWorkshop(self)
-                workshop.draft_result = DraftResult(error="exit 1", called=True)
+                workshop.draft_result = DraftResult(error="exit 1", called=True, service_failed=True)
                 workshop.run()
                 (workshop.root / f"drafts/primer_{TIDES}.1.attempt.json").write_text(damaged, encoding="utf-8")
                 self.assert_stopped(workshop, f"primer_{TIDES}.1.attempt.json: not an attempt record")
@@ -781,7 +781,7 @@ class Stops(unittest.TestCase):
 
     def test_a_first_draft_that_never_started_stops_the_run(self):
         workshop = PrimerWorkshop(self)
-        workshop.draft_result = DraftResult(error="Codex or staging unavailable")
+        workshop.draft_result = DraftResult(error="Codex or staging unavailable", service_failed=True)
         for _ in range(2):  # a rerun without the repair is stopped again
             self.assert_stopped(workshop, f"primer:{TIDES}", f"drafts/primer_{TIDES}.1.*")
         workshop.remove_attempt(TIDES)
@@ -791,7 +791,7 @@ class Stops(unittest.TestCase):
 
     def test_a_recorded_choice_that_became_unusable_before_its_draft_names_the_row_to_remove(self):
         workshop = PrimerWorkshop(self)
-        workshop.draft_result = DraftResult(error="Codex or staging unavailable")
+        workshop.draft_result = DraftResult(error="Codex or staging unavailable", service_failed=True)
         workshop.run()
         workshop.remove_attempt(TIDES)
         workshop.draft_result = None

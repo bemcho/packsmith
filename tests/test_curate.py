@@ -521,7 +521,7 @@ class CommandLine(unittest.TestCase):
     def test_a_rewrite_that_never_started_stops_the_run_and_keeps_the_card(self):
         workshop = six_card_workshop(self)
         workshop.failing["arxiv_2401.00001.ron", 1] = (10,)
-        unavailable = DraftResult(error="Codex or staging unavailable")
+        unavailable = DraftResult(error="Codex or staging unavailable", service_failed=True)
 
         def rewrite(card_id, findings):
             workshop.record_draft(card_id, unavailable, rewrite=True, findings=findings)
