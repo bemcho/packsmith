@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 from tempfile import TemporaryDirectory
 import tomllib
@@ -12,19 +13,21 @@ import unittest
 from unittest.mock import patch
 
 from check import (
-    BUDGET_EXHAUSTED, FINAL_FINDINGS, Receipt, Verdict, build_result, card_digest, read_card,
+    BUDGET_EXHAUSTED, FINAL_FINDINGS, NEVER_LAUNCHED, NO_WRAPPER_REPORT, Receipt, Verdict, build_result, card_digest, read_card,
     read_card_file, signed_card_digest, summary, verdict_problems,
 )
+from budget import Budget
 from curate import (
-    CardProfile, CurationError, FieldRun, MechanicalCheckUnavailable, PacksmithCheck, SelectionUnsupported,
+    CardProfile, CurationError, DraftUnavailable, FieldRun, MechanicalCheckUnavailable, PacksmithCheck, SelectionUnsupported,
     Services, approval_matches, choose, curate, curate_main, default_game, ratios, read_profile,
     only_run, parse_args, sign_card, stamp_lookup_date, with_lookup_date,
 )
-from draft import DraftAttempt, DraftResult, read_candidate, run_attempt, skeleton
+from draft import INTERRUPTED, DraftAttempt, DraftResult, read_candidate, run_attempt, skeleton
 from harvest import write_tsv
 import measures
 from retraction import RetractionResult
 from sources import source_bundle
+from tests.test_check import Rig
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = ROOT / "tests/fixtures"
@@ -214,6 +217,27 @@ class OneRewrite(CurateCase):
         self.assertIsNone(outcome.cost_usd)
         self.assertEqual(fakes.log_rows[0][4], "unknown")
 
+    def test_a_check_that_never_launched_is_logged_as_not_called_and_free(self):
+        for reason in sorted(NEVER_LAUNCHED):
+            with self.subTest(reason):
+                fakes = Fakes(self.card_path)
+                refused = lambda attempt: replace(
+                    check_result(self.card_path, attempt.bundle_digest, attempt.attempt, cost=None),
+                    passed=False, error=reason)
+                outcome = curate(base_candidate(), attempt_fixture("drafted", self.card_path), fakes.draft,
+                                 fakes.mechanical_check, refused, fakes.look_up, fakes.record)
+                self.assertEqual((outcome.state, outcome.check_count, outcome.cost_usd), ("discard", 0, 0))
+                self.assertEqual(fakes.log_rows, [[CARD, "1", "rewrite", "no", "0", "1"],
+                                                  [CARD, "2", "discard", "no", "0", "1"]])
+
+    def test_an_interrupted_first_attempt_is_not_a_source_fault(self):
+        interrupted = replace(attempt_fixture("source_failure", self.card_path), error=INTERRUPTED)
+        fakes = Fakes(self.card_path)
+        with self.assertRaisesRegex(DraftUnavailable, CARD):
+            curate(base_candidate(), interrupted, fakes.draft, fakes.mechanical_check, fakes.check_model,
+                   fakes.look_up, fakes.record)
+        self.assertEqual((fakes.lookup_calls, fakes.log_rows), (0, []))
+
     def test_a_rewrite_from_another_bundle_is_not_checked(self):
         fakes = Fakes(self.card_path, checks=[(8,)])
         other = replace(attempt_fixture("rewritten", self.card_path), bundle_digest="sha256:" + "b" * 64)
@@ -372,6 +396,9 @@ class Workshop:
 
     def draft(self, card_id, answer, **rewrite):
         result = DraftResult(answer or None, "fake-sol-v1", None if answer else "timeout", called=True)
+        return self.record_draft(card_id, result, **rewrite)
+
+    def record_draft(self, card_id, result, **rewrite):
         with patch("draft.send", return_value=result) as send:
             run_attempt(card_id, self.candidates, self.root, self.root / "drafts", DRAFT_CONFIG, DAY, **rewrite)
         return send
@@ -548,6 +575,44 @@ class CommandLine(unittest.TestCase):
         workshop.check_error = None
         self.assertEqual(workshop.run()[:2], (0, "curate: 6 approved, 0 short\n"))
 
+    def test_a_rewrite_that_never_started_stops_the_run_and_keeps_the_card(self):
+        workshop = six_card_workshop(self)
+        workshop.failing["arxiv_2401.00001.ron", 1] = (10,)
+        unavailable = DraftResult(error="Codex or staging unavailable")
+
+        def rewrite(card_id, findings):
+            workshop.record_draft(card_id, unavailable, rewrite=True, findings=findings)
+
+        with patch.object(workshop, "rewrite", rewrite):
+            status, out, err = workshop.run()
+        self.assertEqual((status, out), (2, ""))
+        for part in (CARD, "Codex or staging unavailable", "drafts/arxiv_2401.00001.2.*"):
+            self.assertIn(part, err)
+        self.assertEqual((workshop.cards("rejected"), workshop.log()[1:]),
+                         ([], ["arxiv:2401.00001\t1\trewrite\tyes\t0.12\t1"]))
+        for path in (workshop.root / "drafts").glob("arxiv_2401.00001.2.*"):
+            path.unlink()
+        self.assertEqual(workshop.run()[:2], (0, "curate: 6 approved, 0 short\n"))
+        self.assertIn(("rewrite", CARD), workshop.calls)
+        self.assertNotIn(("check", "arxiv_2401.00001.ron", 1), workshop.calls)
+
+    def test_an_interrupted_first_attempt_stops_the_run_and_can_be_drafted_again(self):
+        workshop = six_card_workshop(self)
+        workshop.rows.append(dict(workshop.rows[0], id="arxiv:2401.00007", source_id="2401.00007"))
+        write_tsv(workshop.rows, workshop.candidates)
+        with patch("draft.prepared_bundle", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            workshop.draft("arxiv:2401.00007", answer_for("weather"))
+        status, out, err = workshop.run()
+        self.assertEqual((status, out), (2, ""))
+        for part in ("arxiv:2401.00007", "interrupted", "drafts/arxiv_2401.00007.1.*", "draft.py"):
+            self.assertIn(part, err)
+        self.assertEqual(workshop.cards("rejected"), [])
+        self.assertFalse(any("00007" in row for row in workshop.log()))
+        for path in (workshop.root / "drafts").glob("arxiv_2401.00007.1.*"):
+            path.unlink()
+        workshop.draft("arxiv:2401.00007", answer_for("weather"))
+        self.assertEqual(workshop.run()[:2], (0, "curate: 6 approved, 0 short\n"))
+
     def test_an_interrupted_approval_is_finished_without_new_calls(self):
         workshop = six_card_workshop(self)
         workshop.run()
@@ -703,7 +768,7 @@ class LiveServices(unittest.TestCase):
 
     def run_live(self, workshop, config):
         game = workshop.root / "game"
-        game.mkdir()
+        game.mkdir(exist_ok=True)
         (game / "Cargo.toml").touch()
         argv = ["--candidates", str(workshop.candidates), "--root", str(workshop.root), "--field", "PLA",
                 "--tags", ",".join(TAGS), "--game", str(game)]
@@ -741,6 +806,59 @@ class LiveServices(unittest.TestCase):
               patch("curate.retraction", lambda candidate, fetch, today: workshop.look_up(candidate))):
             self.assertEqual(self.run_live(workshop, config), (0, "curate: 6 approved, 0 short\n", ""))
         self.assertTrue(any(finding.startswith("checklist 10: ") for finding in workshop.findings))
+
+
+    def run_with_wrapper(self, workshop, config):
+        """The live wiring with the real `check_card`, whose wrapper and Claude are `Rig`'s fakes."""
+        def rewrite(card_id, candidates, root, drafts, table, today, **options):
+            workshop.rewrite(card_id, options["findings"])
+
+        workshop.calls.clear()
+        with (patch("curate.urlopen_fetch"), patch("curate.run_attempt", rewrite),
+              patch("curate.PacksmithCheck.findings", return_value=()),
+              patch("curate.retraction", lambda candidate, fetch, today: workshop.look_up(candidate))):
+            return self.run_live(workshop, config)
+
+    def budgeted(self, rig):
+        budget = Budget(rig.dir / "budget.sqlite", Decimal("15"))
+        budget.initialize()
+        return budget, self.config(**rig.table(budget_usd="15", ledger=str(budget.ledger)))
+
+    def test_a_wrapper_refusal_stops_the_run_and_charges_no_card(self):
+        for exit_code, streams in ((2, {"stdout": "refused: $200.00 used this month"}),
+                                   (1, {"stderr": "error: no key file at /no/key"})):
+            with self.subTest(exit_code=exit_code):
+                workshop = six_card_workshop(self)
+                rig = Rig(self, dict(streams, exit_code=exit_code))
+                budget, config = self.budgeted(rig)
+                status, out, err = self.run_with_wrapper(workshop, config)
+                self.assertEqual((status, out, err), (2, "", f"curate: {CARD}: {NO_WRAPPER_REPORT}\n"))
+                self.assertIsNotNone(rig.call())
+                self.assertEqual(workshop.calls, [("look up", CARD)])  # no rewrite and no second card
+                self.assertFalse((workshop.root / "reports/checks.tsv").exists())
+                self.assertEqual(workshop.cards("rejected"), [])
+                self.assertEqual(budget.remaining(), 15)
+                rig.behave(load_fixture("check_pass.json"))
+                self.assertEqual(self.run_with_wrapper(workshop, config)[:2],
+                                 (0, "curate: 6 approved, 0 short\n"))
+
+    def test_a_paid_check_is_logged_when_its_charge_cannot_be_settled(self):
+        workshop = six_card_workshop(self)
+        budget, config = self.budgeted(Rig(self))
+        with patch.object(Budget, "settle", side_effect=sqlite3.OperationalError("database is locked")), \
+                self.assertLogs("check", "WARNING") as logs:
+            self.assertEqual(self.run_with_wrapper(workshop, config)[:2], (0, "curate: 6 approved, 0 short\n"))
+        self.assertEqual(len(logs.output), 6)
+        self.assertEqual([row.split("\t")[2:5] for row in workshop.log()[1:]], [["pass", "yes", "0.12"]] * 6)
+        self.assertEqual(budget.remaining(), Decimal("10.50"))  # six full caps of 0.75 stay held
+
+    def test_a_missing_table_is_named(self):
+        for name in ("draft", "check", "harvest"):
+            with self.subTest(name):
+                config = self.config(cap="0.75")
+                del config[name]
+                status, out, err = self.run_live(six_card_workshop(self), config)
+                self.assertEqual((status, out, err), (2, "", f"curate: the configuration has no [{name}] table\n"))
 
 
 class ApprovalContract(unittest.TestCase):
@@ -831,14 +949,22 @@ class MechanicalAdapter(CurateCase):
             return subprocess.CompletedProcess(argv, exit_code, stdout, "")
 
         with patch.dict(os.environ, {"OPENAI_API_KEY": SENTINEL}):
-            return PacksmithCheck(Path("/game"), "PLA", Path("c.tsv"), Path("tables"), run)(self.card_path)
+            return PacksmithCheck(Path("game"), "PLA", Path("c.tsv"), Path("tables"), run)(self.card_path)
 
     def test_only_this_card_is_checked_and_no_key_is_passed(self):
         self.assertEqual(self.run_with(0, "checked 1 cards: 1 pass, 0 fail\n"), ())
         self.assertEqual(self.copied, [Path("PLA/arxiv_2401.00001.ron")])
         self.assertIn("--locked", self.argv)  # never rewrites the game's lockfile
-        self.assertEqual(self.argv[self.argv.index("--data") + 1], "/game/data")
         self.assertNotIn(SENTINEL, repr(self.options["env"]))
+
+    def test_the_tool_runs_in_the_game_checkout_on_absolute_paths(self):
+        self.run_with(0, "checked 1 cards: 1 pass, 0 fail\n")
+        self.assertEqual(self.options["cwd"], Path("game"))  # where rustup finds rust-toolchain.toml
+        here = Path.cwd()
+        for option, path in (("--manifest-path", "game/Cargo.toml"), ("--candidates", "c.tsv"),
+                             ("--tables", "tables"), ("--data", "game/data")):
+            self.assertEqual(self.argv[self.argv.index(option) + 1], str(here / path))
+        self.assertTrue(Path(self.argv[self.argv.index("check") + 1]).is_absolute())
 
     def test_findings_are_returned_and_a_broken_tool_is_not_a_finding(self):
         line = "FAIL 30 arxiv:2401.00001 game.name: too long"

@@ -32,13 +32,13 @@ import tomllib
 
 from attempts import attempt_file, card_stem, first_attempt_recorded
 from check import (
-    INDEPENDENT_FINDINGS, RETRACTION_LINE, SIGNATURE_KEYS, WORKSHOP_FAULTS, CheckFailed, CheckResult,
-    Verdict, card_digest, check_card, check_settings, checklist_row, final_checklist, read_card,
+    INDEPENDENT_FINDINGS, NEVER_LAUNCHED, RETRACTION_LINE, SIGNATURE_KEYS, WORKSHOP_FAULTS, CheckFailed,
+    CheckResult, Verdict, card_digest, check_card, check_settings, checklist_row, final_checklist, read_card,
     rows_of, sentence_row, sentence_row_problems, signature_value_span, signed_card_digest,
     single_line_value, split_lines, verdict_problems,
 )
 from draft import (
-    FIELDS, RUNTIME_VARS, DraftAttempt, backend_error, contains_secret, parse_answer, ron_str,
+    FIELDS, INTERRUPTED, RUNTIME_VARS, DraftAttempt, backend_error, contains_secret, parse_answer, ron_str,
     run_attempt, secrets, skeleton,
 )
 from harvest import csv_list
@@ -83,6 +83,10 @@ class CurationError(Exception):
     """The run cannot go on; the message is safe to print."""
 
 
+class DraftUnavailable(CurationError):
+    """A recorded attempt never ran to its end, which says nothing about the card."""
+
+
 class CheckUnavailable(CurationError):
     """The independent check could not run, which says nothing about the card."""
 
@@ -110,16 +114,21 @@ class AttemptReview:
     mechanical_pass: bool = False
     check: CheckResult | None = None
 
+    @property
+    def check_called(self):
+        return self.check is not None and self.check.error not in NEVER_LAUNCHED
+
+    @property
+    def cost_usd(self):
+        """The check's charge: zero when none was launched, None when the charge is unknown."""
+        return self.check.cost_usd if self.check_called else Decimal(0)
+
     def log_row(self):
         """This attempt's row of `reports/checks.tsv`; an unreported charge is never zero."""
+        cost = "unknown" if self.cost_usd is None else format(self.cost_usd, "f")
         values = (self.attempt.card_id, self.attempt.attempt, self.outcome,
-                  "no" if self.check is None else "yes", self.cost_text(), self.attempt.draft_runs)
+                  "yes" if self.check_called else "no", cost, self.attempt.draft_runs)
         return dict(zip(measures.CHECK_COLUMNS, map(str, values), strict=True))
-
-    def cost_text(self):
-        if self.check is None:
-            return "0"
-        return "unknown" if self.check.cost_usd is None else format(self.check.cost_usd, "f")
 
 
 @dataclass(frozen=True)
@@ -189,7 +198,8 @@ def review_attempt(attempt, bundle_digest, looked_up_on, mechanical_check, check
         return AttemptReview(attempt, failed, findings)
     check = check_model(attempt)
     findings = check_findings(check)
-    return AttemptReview(attempt, failed if findings else PASS, findings, True, check)
+    return AttemptReview(attempt, failed if findings else PASS, findings, mechanical_pass=True,
+                         check=check)
 
 
 def supported_tags(card_path, check):
@@ -198,14 +208,13 @@ def supported_tags(card_path, check):
     return tuple((tag, evidence) for tag in read_profile(read_text(card_path)).tags)
 
 
-def total_cost(checks):
-    costs = [check.cost_usd for check in checks]
+def total_cost(reviews):
+    costs = [review.cost_usd for review in reviews]
     return None if None in costs else sum(costs, Decimal(0))
 
 
 def outcome_of(reviews):
     last = reviews[-1]
-    checks = [review.check for review in reviews if review.check is not None]
     passed = last.outcome == PASS
     card_path = last.attempt.card_path if passed else None
     return CurateOutcome(
@@ -214,8 +223,25 @@ def outcome_of(reviews):
         check_result=last.check if passed else None, approval=None,
         supported_tags=supported_tags(Path(card_path), last.check) if passed else (),
         reason=f"passed on attempt {last.attempt.attempt}" if passed else "; ".join(last.findings),
-        draft_count=sum(review.attempt.draft_runs for review in reviews), check_count=len(checks),
-        cost_usd=total_cost(checks))
+        draft_count=sum(review.attempt.draft_runs for review in reviews),
+        check_count=sum(review.check_called for review in reviews), cost_usd=total_cost(reviews))
+
+
+def require_finished(first_attempt):
+    """An attempt stopped before its source was read is no evidence against that source."""
+    if first_attempt.error == INTERRUPTED and first_attempt.bundle_digest is None:
+        card_id = first_attempt.card_id
+        raise DraftUnavailable(
+            f"{card_id}: the first attempt was interrupted; remove drafts/{card_stem(card_id)}.1.* and any "
+            "unsigned card and notes it left, then run draft.py for this card again")
+
+
+def require_started(rewrite):
+    """A rewrite without a model run is the workshop's fault and does not use up the card's one rewrite."""
+    if rewrite.draft_runs == 0:
+        raise DraftUnavailable(
+            f"{rewrite.card_id}: the rewrite recorded no model run ({rewrite.error}); fix the cause, remove "
+            f"drafts/{card_stem(rewrite.card_id)}.2.* and run curate.py again")
 
 
 def curate(candidate, first_attempt, draft, mechanical_check, check_model, retraction, record):
@@ -223,8 +249,10 @@ def curate(candidate, first_attempt, draft, mechanical_check, check_model, retra
 
     `draft(findings)` writes the one rewrite, `mechanical_check(attempt)` returns findings,
     `check_model(attempt)` a CheckResult and `retraction(candidate)` a RetractionResult.
-    `record(review, lookup)` keeps each review before the next step.
+    `record(review, lookup)` keeps each review before the next step. An attempt that never ran to
+    its end raises DraftUnavailable.
     """
+    require_finished(first_attempt)
     if first_attempt.bundle_digest is None:
         return rejected(first_attempt, f"no valid source: {first_attempt.error}", None, record)
     lookup = retraction(candidate)
@@ -239,7 +267,9 @@ def curate(candidate, first_attempt, draft, mechanical_check, check_model, retra
 
     reviews = [review(first_attempt)]
     if reviews[0].outcome == REWRITE:
-        reviews.append(review(draft(reviews[0].findings)))
+        rewritten = draft(reviews[0].findings)
+        require_started(rewritten)
+        reviews.append(review(rewritten))
     return outcome_of(reviews)
 
 
@@ -786,7 +816,7 @@ class FieldRun:
         self.root, self.field = args.root, args.field
         self.tags, self.keep_per_tag = tuple(dict.fromkeys(args.tags)), args.keep_per_tag
         self.candidates = args.candidates
-        self.draft_config = config["draft"]
+        self.draft_config = config_table(config, "draft")
         self.drafts = args.root / "drafts"
         self.sensitive = secrets(self.draft_config)
         self.shelf = Shelf(args.root / "cards-src", args.field)
@@ -802,8 +832,10 @@ class FieldRun:
     def execute(self):
         field_limits(self.field)  # an unsupported field must not cost anything
         existing = self.approved_profiles()
-        pool = [(desk, outcome) for desk, outcome in map(self.settle, self.unapproved_records())
-                if outcome is not None]
+        records = self.shortlisted_records()
+        self.report_undrafted(records)
+        settled = (self.settle(record) for record in records if self.is_unfinished(record["id"]))
+        pool = [passed for passed in settled if passed is not None]
         profiles = [read_profile(read_text(desk.card_path)) for desk, _ in pool]
         selection = choose(profiles, self.field, self.tags, self.keep_per_tag, existing)
         signed = [*existing, *selection.chosen]
@@ -832,28 +864,32 @@ class FieldRun:
                 profiles.append(read_profile(read_text(card_path)))
         return profiles
 
-    def unapproved_records(self):
-        """The field's shortlisted candidates that are drafted and not signed, in ranked order."""
-        records = [record for record in read_candidates(self.candidates)
-                   if record["fields"] == self.field and record["shortlist"] in self.tags]
-        for record in sorted(records, key=rank_key):
+    def shortlisted_records(self):
+        """The field's candidates shortlisted for these tags, in ranked order."""
+        return sorted((record for record in read_candidates(self.candidates)
+                       if record["fields"] == self.field and record["shortlist"] in self.tags), key=rank_key)
+
+    def is_unfinished(self, card_id):
+        """True for a drafted card that is not signed."""
+        return first_attempt_recorded(self.drafts, card_id) and not self.shelf.holds_approval(card_id)
+
+    def report_undrafted(self, records):
+        for record in records:
             if not first_attempt_recorded(self.drafts, record["id"]):
                 print(f"{record['id']}: no recorded first attempt; run draft.py first", file=sys.stderr)
-            elif not self.shelf.holds_approval(record["id"]):
-                yield record
 
     def settle(self, candidate):
-        """(desk, outcome) for a card that passed and waits in `pending/`, else (None, None)."""
+        """(desk, outcome) for a card that passed and waits in `pending/`, else None."""
         card_id = candidate["id"]
         final = self.log.final_row(card_id)
         if final is not None and final["outcome"] in (DISCARD, SURPLUS):
             self.archive(card_id)
-            return None, None
+            return None
         if final is None:
             self.shelf.gather(card_id, Shelf.ACTIVE)
             if CardDesk(self, candidate, Shelf.ACTIVE).curate().state == DISCARD:
                 self.archive(card_id)
-                return None, None
+                return None
         self.shelf.gather(card_id, Shelf.PENDING)
         desk = CardDesk(self, candidate, Shelf.PENDING)
         return desk, desk.curate()  # replayed from the dossier: no call is made
@@ -877,7 +913,11 @@ class FieldRun:
 
 @dataclass(frozen=True)
 class PacksmithCheck:
-    """The game's own `packsmith check`, run on a copy of one card."""
+    """The game's own `packsmith check`, run on a copy of one card.
+
+    It runs inside the game checkout, whose `rust-toolchain.toml` rustup finds from there, so every
+    path it is given is absolute.
+    """
     game: Path
     field: str
     candidates: Path
@@ -892,16 +932,17 @@ class PacksmithCheck:
             return self.findings(cards.parent)
 
     def argv(self, cards_src):
+        game, candidates, tables = (path.absolute() for path in (self.game, self.candidates, self.tables))
         return ["cargo", "run", "--quiet", "--locked", "--message-format=short",
-                "--manifest-path", str(self.game / "Cargo.toml"), "-p", "af_packsmith", "--",
-                "check", str(cards_src), "--candidates", str(self.candidates),
-                "--tables", str(self.tables), "--data", str(self.game / "data")]
+                "--manifest-path", str(game / "Cargo.toml"), "-p", "af_packsmith", "--",
+                "check", str(cards_src.absolute()), "--candidates", str(candidates),
+                "--tables", str(tables), "--data", str(game / "data")]
 
     def findings(self, cards_src):
         env = {name: os.environ[name] for name in (*RUNTIME_VARS, *CARGO_VARS) if name in os.environ}
         try:
-            completed = self.run(self.argv(cards_src), env=env, text=True, capture_output=True,
-                                 timeout=MECHANICAL_TIMEOUT_S)
+            completed = self.run(self.argv(cards_src), cwd=self.game, env=env, text=True,
+                                 capture_output=True, timeout=MECHANICAL_TIMEOUT_S)
         except (OSError, UnicodeError, subprocess.TimeoutExpired) as error:
             raise MechanicalCheckUnavailable("packsmith check could not run") from error
         *lines, total = completed.stdout.splitlines() or [""]
@@ -917,15 +958,22 @@ def default_game():
     return Path(os.environ.get("PACKSMITH_GAME") or ROOT.parent / "aetherfall")
 
 
+def config_table(config, name):
+    if not isinstance(config.get(name), dict):
+        raise CurationError(f"the configuration has no [{name}] table")
+    return config[name]
+
+
 def live_services(args, config):
     """The real drafter, checkers and look-up, refused before any work when one is not configured."""
-    draft_config = config["draft"]
+    draft_config, check_config, harvest_config = (
+        config_table(config, name) for name in ("draft", "check", "harvest"))
     if error := backend_error(draft_config, secrets(draft_config)):
         raise CurationError(error)
-    check_settings(config["check"])
+    check_settings(check_config)
     if not (args.game / "Cargo.toml").is_file():
         raise CurationError("--game names no Aetherfall checkout")
-    client = SourceClient(urlopen_fetch(config["harvest"]), time.sleep, request_delay(config["harvest"]))
+    client = SourceClient(urlopen_fetch(harvest_config), time.sleep, request_delay(harvest_config))
 
     def rewrite(card_id, findings):
         run_attempt(card_id, args.candidates, args.root, args.root / "drafts", draft_config, lookup_date(),
@@ -934,7 +982,7 @@ def live_services(args, config):
     return Services(
         rewrite=rewrite,
         packsmith_check=PacksmithCheck(args.game, args.field, args.candidates, args.root / "tables"),
-        check_card=lambda card_path, bundle, attempt: check_card(card_path, bundle, config["check"], attempt),
+        check_card=lambda card_path, bundle, attempt: check_card(card_path, bundle, check_config, attempt),
         look_up=lambda candidate: retraction(candidate, client.get, lookup_date()))
 
 

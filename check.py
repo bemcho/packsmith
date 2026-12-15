@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -84,9 +85,17 @@ TEXT_TOO_LONG = f"a finding reason or source location is longer than {MAX_FINDIN
 NOT_SUCCESS = "check run did not report success"
 BUDGET_EXHAUSTED = "Packsmith budget exhausted, ask the owner before continuing"
 BUDGET_UNAVAILABLE = "Packsmith budget unavailable"
+NO_WRAPPER_REPORT = "the check wrapper failed without a report; see its key file and monthly budget"
+PROMPT_UNREADABLE = "check prompt unreadable"
+BRIEF_SECRET = "brief contains a secret"
+REQUEST_SECRET = "request contains a secret"
 # The workshop, not the card, is at fault: such a result says nothing about the card.
 WORKSHOP_FAULTS = frozenset({NO_CAP, UNSUPPORTED_CLAUDE, UNAVAILABLE, BUDGET_EXHAUSTED,
-                             BUDGET_UNAVAILABLE})
+                             BUDGET_UNAVAILABLE, NO_WRAPPER_REPORT})
+# A result that counts against the card although no check was launched, so nothing was charged.
+NEVER_LAUNCHED = frozenset({PROMPT_UNREADABLE, BRIEF_SECRET, REQUEST_SECRET})
+
+LOG = logging.getLogger(__name__)
 
 SIGNATURE_KEYS = ("reviewed_by", "reviewed_on")
 # <indent>reviewed_by: "<printable ASCII without quote or backslash>",<LF>
@@ -392,9 +401,9 @@ def checked_brief(card, bundle, sensitive):
     try:
         brief = compose_brief(card.text, bundle)
     except (OSError, UnicodeError) as error:
-        raise CheckFailed("check prompt unreadable") from error
+        raise CheckFailed(PROMPT_UNREADABLE) from error
     if contains_secret(brief, sensitive):
-        raise CheckFailed("brief contains a secret")
+        raise CheckFailed(BRIEF_SECRET)
     return brief
 
 
@@ -493,6 +502,24 @@ def run_in_own_group(argv, *, timeout=None, capture_output=False, **options):
         return subprocess.CompletedProcess(leader.args, leader.returncode, stdout, stderr)
 
 
+def refused_to_start(completed):
+    """True for the wrapper's own refusals, which come before it starts Claude.
+
+    Its monthly limit exits 2 and its key file checks exit 1 with an `error:` line. Any other
+    failure, such as a traceback or a signal, may have come after a paid run.
+    """
+    return completed.returncode == 2 or (completed.returncode == 1
+                                         and completed.stderr.startswith("error: "))
+
+
+def settle_hold(budget, reservation, cost):
+    """Settle the hold at `cost`. A ledger failure keeps the full hold and the paid verdict."""
+    try:
+        budget.settle(reservation, cost)
+    except (sqlite3.Error, ArithmeticError):
+        LOG.warning("Packsmith budget: run %d was not settled; its full cap stays held", reservation)
+
+
 def launch(settings, name, brief, sensitive, run):
     """Run the wrapper once under volatile staging; only the parsed report leaves the root.
 
@@ -506,7 +533,7 @@ def launch(settings, name, brief, sensitive, run):
             require_hardened_claude(settings, stage, env, run)
             argv = wrapper_argv(settings, name, stage)
             if any(contains_secret(arg, sensitive) for arg in argv):
-                raise CheckFailed("request contains a secret")
+                raise CheckFailed(REQUEST_SECRET)
             if settings.budget:
                 reservation, cap = settings.budget.reserve(settings.cap)
                 argv = wrapper_argv(replace(settings, cap=cap), name, stage)
@@ -514,11 +541,14 @@ def launch(settings, name, brief, sensitive, run):
                             timeout=settings.timeout_s)
             unsafe = any(contains_secret(text, sensitive)
                          for text in (completed.stdout, completed.stderr))
+            if completed.returncode != 0 and not os.path.lexists(stage.report_json):
+                if settings.budget and refused_to_start(completed):
+                    settle_hold(settings.budget, reservation, Decimal(0))
+                raise CheckFailed(NO_WRAPPER_REPORT)
             report = read_report(stage.report_json)
-            if settings.budget and report is not None:
-                cost = reported_cost(report)
-                if cost is not None:
-                    settings.budget.settle(reservation, cost)
+            cost = None if report is None else reported_cost(report)
+            if settings.budget and cost is not None:
+                settle_hold(settings.budget, reservation, cost)
             return Outcome(completed.returncode, unsafe, report)
     except Exhausted as error:
         raise CheckFailed(BUDGET_EXHAUSTED) from error

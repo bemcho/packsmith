@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import sqlite3
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -18,7 +19,8 @@ from unittest.mock import patch
 
 from budget import Budget, Exhausted
 from check import (
-    FINAL_FINDINGS, HARDENING_FLAGS, INDEPENDENT_FINDINGS, MAX_FINDING_TEXT_CHARS, NO_CAP, NOT_SUCCESS,
+    BRIEF_SECRET, FINAL_FINDINGS, HARDENING_FLAGS, INDEPENDENT_FINDINGS, MAX_FINDING_TEXT_CHARS,
+    NEVER_LAUNCHED, NO_CAP, NO_WRAPPER_REPORT, NOT_SUCCESS, PROMPT_PATH, PROMPT_UNREADABLE, REQUEST_SECRET,
     TEXT_TOO_LONG, UNAVAILABLE, UNSUPPORTED_CLAUDE, CheckRequestError, CheckResultMismatch,
     FindingsRefused, card_digest, check_card, final_checklist, kill_process_group, prompt_text,
     read_card, reported_cost, run_in_own_group, signed_card_digest, stage_run,
@@ -345,6 +347,32 @@ class CampaignBudget(unittest.TestCase):
         self.assertFalse(self.rig.check(**self.config).passed)
         self.assertEqual(self.budget.remaining(), Decimal("0.12"))
 
+    def test_only_a_wrapper_that_refused_to_start_releases_its_hold(self):
+        refused, held = Decimal("0.24"), Decimal(0)
+        cases = {
+            "monthly limit": (dict(exit_code=2, stdout="refused: $200.00 used this month"), refused),
+            "key file": (dict(exit_code=1, stderr="error: key file is empty\n"), refused),
+            "crash": (dict(exit_code=1, stderr="Traceback (most recent call last):\n"), held),
+            "unreadable report": (dict(exit_code=2, raw_report="{not json"), held),
+        }
+        for name, (behaviour, remaining) in cases.items():
+            with self.subTest(name):
+                self.budget.ledger.unlink()
+                self.budget.initialize()
+                self.rig.behave(behaviour)
+                self.assertFalse(self.rig.check(**self.config).passed)
+                self.assertEqual(self.budget.remaining(), remaining)
+
+    def test_a_failed_settlement_keeps_the_paid_verdict_and_the_full_hold(self):
+        for failure in (sqlite3.OperationalError("database is locked"), OverflowError()):
+            with self.subTest(failure), patch.object(Budget, "settle", side_effect=failure), \
+                    self.assertLogs("check", "WARNING") as logs:
+                result = check_card(self.rig.card_path, self.rig.bundle,
+                                    self.rig.table(**dict(self.config, budget_usd="1.50")), 1)
+            self.assertEqual((result.passed, result.cost_usd, result.error), (True, Decimal("0.12"), None))
+            self.assertIn("not settled", logs.output[0])
+        self.assertEqual(replace(self.budget, limit=Decimal("1.50")).remaining(), 0)  # two full caps of 0.75
+
     def test_offline_preflight_requires_permission_and_does_not_spend(self):
         from preflight import verify
         from check import CheckFailed
@@ -583,6 +611,27 @@ class FailClosed(unittest.TestCase):
                 self.assertFalse(result.passed)
                 self.assertEqual((result.error, result.cost_usd, result.date), (reason, cost, None))
                 self.assertEqual((result.sentence_findings, result.checklist_findings), ((), ()))
+
+    def test_a_failed_wrapper_without_a_report_is_told_from_an_unusable_report(self):
+        for exit_code in (1, 2, 3):
+            with self.subTest(exit_code=exit_code):
+                result = Rig(self, dict(exit_code=exit_code)).check()
+                self.assertEqual((result.passed, result.error, result.cost_usd), (False, NO_WRAPPER_REPORT, None))
+                result = Rig(self, dict(exit_code=exit_code, raw_report="{not json")).check()
+                self.assertEqual(result.error, f"wrapper exit {exit_code}")
+
+    def test_the_reasons_named_never_launched_start_no_wrapper(self):
+        model = "sentinel-model-42"
+        cases = {PROMPT_UNREADABLE: ("unused", Path("/no/such/prompt.md")),
+                 BRIEF_SECRET: ("A storm title", PROMPT_PATH), REQUEST_SECRET: (model, PROMPT_PATH)}
+        self.assertEqual(set(cases), NEVER_LAUNCHED)
+        for reason, (key, prompt) in cases.items():
+            rig = Rig(self)
+            with self.subTest(reason), patch.dict(os.environ, {"PACKSMITH_TEST_API_KEY": key}), \
+                    patch("check.PROMPT_PATH", prompt):
+                result = rig.check(model=model)
+                self.assertEqual((result.passed, result.error, result.cost_usd), (False, reason, None))
+                self.assertIsNone(rig.call())
 
     def test_budget_refusal_keeps_the_actual_charge_and_runtime_model(self):
         result = Rig(self, load_fixture("check_budget.json")).check()

@@ -80,6 +80,9 @@ class DraftResult:
     called: bool = False
 
 
+INTERRUPTED = "interrupted attempt"  # on record from before the source is read until the attempt ends
+
+
 @dataclass
 class DraftAttempt:
     card_id: str
@@ -829,6 +832,8 @@ def prior_card_directory(root, stem, rewrite):
 
 def run_attempt(card_id, candidates, root, drafts, config, today, *, rewrite=False, findings=()):
     """Record a first draft, or one explicitly requested curation rewrite told its `findings`."""
+    if findings and not rewrite:
+        raise ValueError("only a rewrite may be told findings")
     drafts.mkdir(parents=True, exist_ok=True)
     lock = os.open(drafts, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -847,7 +852,7 @@ def record_attempt(card_id, candidates, root, drafts, config, today, rewrite, fi
         raise DraftSkipped("rewrite requires only a recorded first attempt")
     existing = prior_card_directory(root, stem, rewrite)
     attempt_path = attempt_file(drafts, card_id, number)
-    attempt = DraftAttempt(card_id, number, error="interrupted attempt")
+    attempt = DraftAttempt(card_id, number, error=INTERRUPTED)
     atomic_write(attempt_path, json.dumps(asdict(attempt), indent=2) + "\n")
     cards = existing or root / "cards-src" / "PLA"
     bundle, answer, card = None, None, None

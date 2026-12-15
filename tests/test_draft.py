@@ -565,6 +565,14 @@ class DraftTests(unittest.TestCase):
         self.assertLess(second.index(json.dumps([finding])), second.index("### Read-only facts"))
         self.assertEqual(first.partition("### Read-only facts")[2], second.partition("### Read-only facts")[2])
 
+    def test_a_first_draft_refuses_findings_and_records_nothing(self):
+        with TemporaryDirectory() as root, patch("draft.subprocess.run") as run:
+            folder = Path(root)
+            with self.assertRaisesRegex(ValueError, "only a rewrite"):
+                run_attempt(CARD, CANDIDATES, folder, folder / "drafts", config(), DAY, findings=("late",))
+            run.assert_not_called()
+            self.assertEqual(list(folder.iterdir()), [])
+
     def test_no_answer_still_reserves_an_attempt(self):
         with TemporaryDirectory() as root:
             cli(root, fake_codex(""))
