@@ -14,6 +14,14 @@ class Exhausted(Exception):
     pass
 
 
+def unsettled_holds(ledger):
+    """(number of runs, USD held) without a settled charge; the ledger does not say why. Read only."""
+    with closing(sqlite3.connect(ledger.absolute().as_uri() + "?mode=ro", uri=True)) as db:
+        runs, held = db.execute(
+            "SELECT count(*), coalesce(sum(reserved), 0) FROM runs WHERE charged IS NULL").fetchone()
+    return runs, Decimal(held) / MICRO
+
+
 @dataclass(frozen=True)
 class Budget:
     ledger: Path

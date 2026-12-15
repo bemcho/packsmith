@@ -6,6 +6,9 @@ import csv
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
+import sqlite3
+
+from budget import unsettled_holds
 
 
 SLICE_TAGS = ("weather", "climate", "giant-planets")
@@ -104,6 +107,12 @@ def checks_report(path, candidates=None):
     ))
 
 
+def holds_report(ledger):
+    runs, held = unsettled_holds(ledger)
+    return (f"unsettled checks: {runs}, holding {held:.2f} USD in the ledger "
+            "(timed out, crashed, still running or without a reported charge)")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -112,11 +121,16 @@ def main():
     checks = commands.add_parser("checks")
     checks.add_argument("path", type=Path)
     checks.add_argument("--candidates", type=Path)
+    checks.add_argument("--ledger", type=Path, help="also report the budget this ledger holds for unsettled checks")
     args = parser.parse_args()
     try:
-        report = (shortlist_report(args.path) if args.command == "shortlist"
-                  else checks_report(args.path, args.candidates))
-    except (OSError, ValueError, csv.Error) as error:
+        if args.command == "shortlist":
+            report = shortlist_report(args.path)
+        else:
+            report = checks_report(args.path, args.candidates)
+            if args.ledger:
+                report += "\n" + holds_report(args.ledger)
+    except (OSError, ValueError, csv.Error, sqlite3.Error) as error:
         parser.error(str(error))
     print(report)
 

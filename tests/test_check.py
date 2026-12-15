@@ -222,6 +222,13 @@ class Rig:
         return result
 
 
+def wrapper_times_out(argv, **options):
+    """`subprocess.run`, except that the wrapper never finishes; the `claude --help` probe still does."""
+    if Path(argv[0]).name == "claude-api-run":
+        raise subprocess.TimeoutExpired(argv, options["timeout"])
+    return subprocess.run(argv, **options)
+
+
 def with_finding_change(behaviour, number, change):
     rows = behaviour["verdict"]["checklist_findings"]
     target = next(row for row in rows if row["number"] == number)
@@ -350,17 +357,18 @@ class CampaignBudget(unittest.TestCase):
     def test_only_a_wrapper_that_refused_to_start_releases_its_hold(self):
         refused, held = Decimal("0.24"), Decimal(0)
         cases = {
-            "monthly limit": (dict(exit_code=2, stdout="refused: $200.00 used this month"), refused),
-            "key file": (dict(exit_code=1, stderr="error: key file is empty\n"), refused),
-            "crash": (dict(exit_code=1, stderr="Traceback (most recent call last):\n"), held),
-            "unreadable report": (dict(exit_code=2, raw_report="{not json"), held),
+            "monthly limit": (dict(exit_code=2, stdout="refused: $200.00 used this month"), run_in_own_group, refused),
+            "key file": (dict(exit_code=1, stderr="error: key file is empty\n"), run_in_own_group, refused),
+            "crash": (dict(exit_code=1, stderr="Traceback (most recent call last):\n"), run_in_own_group, held),
+            "unreadable report": (dict(exit_code=2, raw_report="{not json"), run_in_own_group, held),
+            "timeout": (load_fixture("check_pass.json"), wrapper_times_out, held),
         }
-        for name, (behaviour, remaining) in cases.items():
+        for name, (behaviour, run, remaining) in cases.items():
             with self.subTest(name):
                 self.budget.ledger.unlink()
                 self.budget.initialize()
                 self.rig.behave(behaviour)
-                self.assertFalse(self.rig.check(**self.config).passed)
+                self.assertFalse(self.rig.check(run=run, **self.config).passed)
                 self.assertEqual(self.budget.remaining(), remaining)
 
     def test_a_failed_settlement_keeps_the_paid_verdict_and_the_full_hold(self):
@@ -674,17 +682,12 @@ class FailClosed(unittest.TestCase):
     def test_timeouts_and_missing_tools_clean_up_and_never_pass(self):
         rig = Rig(self)
 
-        def timing_out(argv, **kwargs):
-            if argv[0] == str(rig.wrapper):
-                raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
-            return subprocess.run(argv, **kwargs)
-
         def missing(argv, **kwargs):
             if argv[0] == str(rig.wrapper):
                 raise FileNotFoundError(argv[0])
             return subprocess.run(argv, **kwargs)
 
-        result = rig.check(run=timing_out)  # Rig.check asserts the staging root is gone
+        result = rig.check(run=wrapper_times_out)  # Rig.check asserts the staging root is gone
         self.assertEqual((result.passed, result.error, result.cost_usd), (False, CHECK_TIMED_OUT, None))
         result = rig.check(run=missing)
         self.assertEqual((result.passed, result.error), (False, UNAVAILABLE))
