@@ -7,70 +7,35 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
-from tempfile import TemporaryDirectory
 import tomllib
 import unittest
 from unittest.mock import patch
 
-from check import (
-    BUDGET_EXHAUSTED, FINAL_FINDINGS, NEVER_LAUNCHED, NO_WRAPPER_REPORT, Receipt, Verdict, build_result, card_digest, read_card,
-    read_card_file, signed_card_digest, summary, verdict_problems,
-)
+from approval import approval_matches
 from budget import Budget
-from curate import (
-    CardProfile, CurationError, DraftUnavailable, FieldRun, MechanicalCheckUnavailable, PacksmithCheck, SelectionUnsupported,
-    Services, approval_matches, choose, curate, curate_main, default_game, ratios, read_profile,
-    only_run, parse_args, sign_card, stamp_lookup_date, with_lookup_date,
+from check import (
+    BUDGET_EXHAUSTED, FINAL_FINDINGS, NEVER_LAUNCHED, NO_WRAPPER_REPORT, card_digest, read_card,
+    signed_card_digest,
 )
-from draft import INTERRUPTED, DraftAttempt, DraftResult, read_candidate, run_attempt, skeleton
+from curate import (
+    DraftUnavailable, FieldRun, MechanicalCheckUnavailable, PacksmithCheck, curate, curate_main,
+    default_game, only_run, parse_args,
+)
+from draft import INTERRUPTED, DraftAttempt, DraftResult
 from harvest import write_tsv
 import measures
 from retraction import RetractionResult
-from sources import source_bundle
+from tests.curation_support import (
+    CARD, CHECKED, CLEAN, COST, DRAFT_CONFIG, LOOKED_UP, ROOT, TAGS, CardCase, Workshop, answer_for,
+    base_candidate, check_result, load_fixture, unsigned_card_text,
+)
 from tests.test_check import Rig
 
-ROOT = Path(__file__).resolve().parents[1]
-FIXTURES = ROOT / "tests/fixtures"
-CARD = "arxiv:2401.00001"
-DAY = "2026-12-20"
-LOOKED_UP = "2026-12-21"
-CHECKED = "2026-12-22"
-TAGS = ("weather", "climate", "giant-planets")
-COST = Decimal("0.12")
 SENTINEL = "sentinel-curate-key/test+42"
 TASK_7_APPROVAL_KEYS = {
     "card_id", "rev", "card_digest", "signed_card_digest", "bundle_digest", "draft_model",
     "check_result", "retraction", "mechanical_pass", "checklist_findings"}
-CLEAN = RetractionResult(True, LOOKED_UP, (), ("arxiv:2401.00001:withdrawn=no",), None)
-
-
-def load_fixture(name):
-    return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
-
-
 ATTEMPTS = load_fixture("attempts.json")
-ANSWER = load_fixture("draft_answer.json")
-DRAFT_CONFIG = tomllib.loads((ROOT / "config.toml").read_text(encoding="utf-8"))["draft"]
-
-
-def base_candidate():
-    return read_candidate(FIXTURES / "candidate.tsv", CARD)
-
-
-def unsigned_card_text():
-    candidate = base_candidate()
-    bundle = source_bundle(candidate, DRAFT_CONFIG, Path("papers"))
-    return skeleton(candidate, ANSWER, "fake-sol-v1", DAY, bundle=bundle)
-
-
-def check_result(card_path, bundle_digest, attempt, failing=(), model="fake-opus-v1", cost=COST):
-    """A CheckResult made by check.py's own rules, with the numbered findings failing."""
-    verdict = load_fixture("check_pass.json")["verdict"]
-    rows = [dict(row, status="fail" if row["number"] in failing else row["status"])
-            for row in verdict["checklist_findings"]]
-    judged = Verdict(tuple(verdict["sentence_findings"]), tuple(rows))
-    return build_result(read_card_file(card_path), bundle_digest, attempt, Receipt(model, cost),
-                        judged, summary(verdict_problems(judged, False)), lambda: CHECKED)
 
 
 def failed_lookup(kind):
@@ -118,11 +83,7 @@ def attempt_fixture(name, card_path):
     return replace(attempt, card_path=str(card_path)) if attempt.card_path else attempt
 
 
-class CurateCase(unittest.TestCase):
-    def setUp(self):
-        self.card_path = Path(self.enterContext(TemporaryDirectory())) / "arxiv_2401.00001.ron"
-        self.card_path.write_text(unsigned_card_text(), encoding="utf-8")
-
+class CurateCase(CardCase):
     def curate(self, attempt="drafted", **fakes):
         fakes = Fakes(self.card_path, **fakes)
         outcome = curate(base_candidate(), attempt_fixture(attempt, self.card_path), fakes.draft,
@@ -250,200 +211,6 @@ class OneRewrite(CurateCase):
         card = read_card(self.card_path.read_bytes())
         self.assertEqual((card.retraction_checked_on, card.digest),
                          (LOOKED_UP, outcome.check_result.card_digest))
-
-
-class Signing(CurateCase):
-    def test_signing_changes_just_the_two_values(self):
-        stamp_lookup_date(self.card_path, LOOKED_UP)
-        unsigned = self.card_path.read_bytes()
-        signed = sign_card(unsigned, "fake-opus-v1", CHECKED)
-        changed = [(old, new) for old, new in zip(unsigned.split(b"\n"), signed.split(b"\n"), strict=True)
-                   if old != new]
-        self.assertEqual(changed, [
-            (b'        reviewed_by: "",', b'        reviewed_by: "fake-opus-v1",'),
-            (b'        reviewed_on: "",', b'        reviewed_on: "2026-12-22",')])
-        self.assertEqual(card_digest(signed), card_digest(unsigned))
-        self.assertEqual(sign_card(signed, "fake-opus-v1", CHECKED), signed)
-
-    def test_a_value_that_breaks_the_signature_line_is_refused(self):
-        for model in ('fake"model', "fake\nmodel", "modèle", "back\\slash"):
-            with self.subTest(model), self.assertRaises(ValueError):
-                sign_card(self.card_path.read_bytes(), model, CHECKED)
-
-    def test_the_shared_game_fixture_is_signed_byte_for_byte(self):
-        game = Path(os.environ.get("PACKSMITH_GAME", ROOT.parent / "aetherfall"))
-        fixture = json.loads((game / "crates/af_packsmith/tests/fixtures/approval_digest.json")
-                             .read_text(encoding="utf-8"))
-        signed = sign_card(fixture["unsigned_card"].encode("utf-8"), "Check Model 2.1 (fixture)", "2026-12-12")
-        self.assertEqual(signed, fixture["signed_card"].encode("utf-8"))
-
-
-def profile(number, tag, *effects, field="PLA", tier=2):
-    """A card with one use in each of three areas; `effects` are (area, effect) pairs."""
-    chosen = dict(effects)
-    return CardProfile(f"c{number}", field, tier, (tag,),
-                       tuple((area, chosen.get(area, "")) for area in ("Science", "People", "Planet")))
-
-
-BENCH_DAY = ("Science", "BenchDayDiscount(fields: [PLA], tiers: [2, 3], percent: 15)")
-HEADROOM = ("People", "Headroom(20)")
-PER_MENDING = ("Planet", "RemainingPerMending(2)")
-
-
-class Choose(unittest.TestCase):
-    def choose(self, cards, existing=(), tags=TAGS, keep=2):
-        selection = choose(cards, "PLA", tags, keep, existing)
-        return [card.card_id for card in selection.chosen], selection.short
-
-    def six(self, *changed):
-        cards = {number: profile(number, tag) for number, tag in enumerate(
-            ("weather", "weather", "climate", "climate", "giant-planets", "giant-planets"), 1)}
-        cards.update({int(card.card_id[1:]): card for card in changed})
-        return list(cards.values())
-
-    def test_two_per_tag_in_ranked_order(self):
-        cards = [*self.six(), profile(7, "weather")]
-        self.assertEqual(self.choose(cards), (["c1", "c2", "c3", "c4", "c5", "c6"],
-                                              dict.fromkeys(TAGS, 0)))
-
-    def test_each_planetary_limit_moves_the_choice_to_an_alternate(self):
-        spare = profile(7, "climate")
-        for name, effect, allowed in (("bench-day Methods", BENCH_DAY, 2), ("Headroom", HEADROOM, 1),
-                                      ("per-Mending", PER_MENDING, 1)):
-            with self.subTest(name):
-                tags = ("weather", "weather", "climate")
-                limited = [profile(number, tags[number - 1], effect) for number in range(4 - allowed, 4)]
-                within = self.six(*limited)
-                self.assertEqual(self.choose([*within, spare])[0], ["c1", "c2", "c3", "c4", "c5", "c6"])
-                over = self.six(*limited, profile(3 - allowed, tags[2 - allowed], effect))
-                self.assertEqual(self.choose([*over, spare])[0], ["c1", "c2", "c4", "c5", "c6", "c7"])
-
-    def test_one_in_four_counts_only_the_relevant_uses(self):
-        three, four = ([profile(1, "weather", HEADROOM), *(profile(n, "climate") for n in range(2, size + 1))]
-                       for size in (3, 4))
-        self.assertFalse(all(ratio.holds for ratio in ratios(three, "PLA")))
-        self.assertTrue(all(ratio.holds for ratio in ratios(four, "PLA")))
-        horizon = replace(profile(1, "weather"), uses=(("Horizon", "Headroom(20)"),))
-        self.assertFalse(all(ratio.holds for ratio in ratios([horizon, *three[1:]], "PLA")))
-
-    def test_existing_cards_fill_places_and_count_against_the_limits(self):
-        existing = [profile(1, "weather", BENCH_DAY), profile(2, "weather", BENCH_DAY)]
-        cards = [profile(3, "weather"), profile(4, "climate", BENCH_DAY), profile(5, "climate")]
-        self.assertEqual(self.choose(cards, existing),
-                         (["c5"], {"weather": 0, "climate": 1, "giant-planets": 2}))
-
-    def test_a_shortfall_is_reported_by_tag(self):
-        chosen, short = self.choose(self.six()[:5])
-        self.assertEqual((chosen, short), (["c1", "c2", "c3", "c4", "c5"],
-                                           {"weather": 0, "climate": 0, "giant-planets": 1}))
-
-    def test_other_tiers_fields_and_tags_are_not_selected(self):
-        cards = [profile(1, "weather", tier=3), profile(2, "weather", field="ENG"), profile(3, "recovery")]
-        self.assertEqual(self.choose(cards)[0], [])
-
-    def test_fields_and_link_plans_without_limits_are_refused(self):
-        with self.assertRaisesRegex(SelectionUnsupported, "ENG"):
-            choose([], "ENG", TAGS, 2, [])
-        with self.assertRaises(SelectionUnsupported):
-            choose([], "PLA", TAGS, 2, [], link_plan={"L1": ("a", "b")})
-
-    def test_existing_cards_outside_the_limits_stop_the_selection(self):
-        existing = [profile(number, "weather", BENCH_DAY) for number in range(3)]
-        with self.assertRaisesRegex(CurationError, "already"):
-            self.choose([], existing)
-
-    def test_the_profile_comes_from_the_card_text(self):
-        text = with_lookup_date(unsigned_card_text(), LOOKED_UP)
-        card = read_profile(text)
-        self.assertEqual((card.card_id, card.field, card.tier, card.tags), (CARD, "PLA", 2, ("weather",)))
-        self.assertEqual([area for area, _ in card.uses], ["Science", "People", "Planet", "Common"])
-        with self.assertRaises(ValueError):
-            read_profile(text.replace("        tier: 2,\n", ""))
-
-
-USE_OF = {"bench_day": (0, {"BenchDayDiscount": {"fields": ["PLA"], "tiers": [2], "percent": 15}}),
-          "headroom": (1, {"Headroom": 20}), "per_mending": (2, {"RemainingPerMending": 2})}
-
-
-def answer_for(tag, effect=None):
-    answer = json.loads(json.dumps(ANSWER))
-    answer["part_c"]["tags"][0]["tag"] = tag
-    if effect:
-        use, value = USE_OF[effect]
-        answer["part_d"]["uses"][use]["effects"] = [value]
-    return json.dumps(answer)
-
-
-class Workshop:
-    """A temporary workshop holding real recorded first attempts, run through the CLI with fakes."""
-
-    def __init__(self, test):
-        self.test = test
-        self.root = Path(test.enterContext(TemporaryDirectory()))
-        self.candidates = self.root / "candidates/pla.tsv"
-        self.candidates.parent.mkdir()
-        self.rows, self.calls = [], []
-        self.failing, self.lookups, self.mechanical, self.rewrites = {}, {}, {}, {}
-        self.check_error = None
-        self.open_calls = 0
-
-    def add(self, number, tag, effect=None, answer=None):
-        source_id = f"2401.{number:05d}"
-        self.rows.append(dict(base_candidate(), id=f"arxiv:{source_id}", source_id=source_id, tags=tag,
-                              shortlist=tag))
-        write_tsv(self.rows, self.candidates)
-        self.draft(f"arxiv:{source_id}", answer_for(tag, effect) if answer is None else answer)
-
-    def draft(self, card_id, answer, **rewrite):
-        result = DraftResult(answer or None, "fake-sol-v1", None if answer else "timeout", called=True)
-        return self.record_draft(card_id, result, **rewrite)
-
-    def record_draft(self, card_id, result, **rewrite):
-        with patch("draft.send", return_value=result) as send:
-            run_attempt(card_id, self.candidates, self.root, self.root / "drafts", DRAFT_CONFIG, DAY, **rewrite)
-        return send
-
-    def services(self):
-        self.open_calls += 1
-        return Services(self.rewrite, self.packsmith_check, self.check, self.look_up)
-
-    def rewrite(self, card_id, findings):
-        self.calls.append(("rewrite", card_id))
-        self.findings = findings
-        self.draft(card_id, self.rewrites.get(card_id, answer_for("weather")), rewrite=True, findings=findings)
-
-    def packsmith_check(self, card_path):
-        self.calls.append(("mechanical", card_path.name))
-        return self.mechanical.get(card_path.name, ())
-
-    def check(self, card_path, bundle, attempt):
-        self.calls.append(("check", card_path.name, attempt))
-        result = check_result(card_path, bundle.digest, attempt, self.failing.get((card_path.name, attempt), ()))
-        return replace(result, passed=False, error=self.check_error) if self.check_error else result
-
-    def look_up(self, candidate):
-        self.calls.append(("look up", candidate["id"]))
-        return self.lookups.get(candidate["id"], CLEAN)
-
-    def run(self, *extra):
-        self.calls.clear()
-        argv = ["--candidates", str(self.candidates), "--root", str(self.root), "--field", "PLA",
-                "--tags", ",".join(TAGS), "--keep-per-tag", "2", *extra]
-        with redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
-            status = curate_main(argv, config={"draft": DRAFT_CONFIG}, open_services=self.services)
-        return status, out.getvalue(), err.getvalue()
-
-    def cards(self, folder=""):
-        return sorted(path.stem[-1] for path in (self.root / "cards-src/PLA" / folder).glob("*.ron"))
-
-    def path(self, number, suffix, folder=""):
-        return self.root / "cards-src/PLA" / folder / f"arxiv_2401.{number:05d}{suffix}"
-
-    def log(self):
-        return (self.root / "reports/checks.tsv").read_text(encoding="utf-8").splitlines()
-
-    def snapshot(self):
-        return {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
 
 
 def six_card_workshop(test):
@@ -709,7 +476,7 @@ class CommandLine(unittest.TestCase):
             return replace(result, checklist_findings=tuple(rows))
 
         with patch.dict(os.environ, {"PACKSMITH_TEST_API_KEY": SENTINEL}), \
-                patch(f"{__name__}.check_result", leaky):
+                patch("tests.curation_support.check_result", leaky):
             _, out, err = workshop.run()
         for path, data in workshop.snapshot().items():
             self.assertNotIn(SENTINEL.encode(), data, path)
@@ -859,85 +626,6 @@ class LiveServices(unittest.TestCase):
                 del config[name]
                 status, out, err = self.run_live(six_card_workshop(self), config)
                 self.assertEqual((status, out, err), (2, "", f"curate: the configuration has no [{name}] table\n"))
-
-
-class ApprovalContract(unittest.TestCase):
-    def setUp(self):
-        workshop = Workshop(self)
-        workshop.add(1, "weather")
-        workshop.run()
-        self.card, self.sidecar = workshop.path(1, ".ron"), workshop.path(1, ".approval.json")
-        self.approval = json.loads(self.sidecar.read_text(encoding="utf-8"))
-
-    def matches(self, approval):
-        self.sidecar.write_text(json.dumps(approval), encoding="utf-8")
-        return approval_matches(self.card, self.sidecar)
-
-    def changed(self, *path, value):
-        approval = json.loads(json.dumps(self.approval))
-        target = approval
-        for key in path[:-1]:
-            target = target[key]
-        target[path[-1]] = value
-        return approval
-
-    def test_every_key_is_required_and_no_other_is_allowed(self):
-        self.assertTrue(self.matches(self.approval))
-        self.assertFalse(self.matches(dict(self.approval, note="x")))
-        for key in self.approval:
-            with self.subTest(key):
-                self.assertFalse(self.matches({name: value for name, value in self.approval.items()
-                                               if name != key}))
-        for name in ("check_result", "retraction"):
-            for key in self.approval[name]:
-                with self.subTest(f"{name}.{key}"):
-                    part = {inner: value for inner, value in self.approval[name].items() if inner != key}
-                    self.assertFalse(self.matches(dict(self.approval, **{name: part})))
-
-    def test_any_changed_value_breaks_the_proof(self):
-        other = "sha256:" + "0" * 64
-        for path, value in (
-                (("card_id",), "arxiv:2401.00002"), (("rev",), 2), (("rev",), True), (("card_digest",), other),
-                (("signed_card_digest",), other), (("bundle_digest",), other), (("draft_model",), "other"),
-                (("mechanical_pass",), False), (("mechanical_pass",), 1),
-                (("check_result", "attempt"), 3), (("check_result", "card_digest"), other),
-                (("check_result", "bundle_digest"), other), (("check_result", "model"), "other"),
-                (("check_result", "model"), None), (("check_result", "date"), LOOKED_UP),
-                (("check_result", "passed"), False), (("check_result", "error"), "timeout"),
-                (("check_result", "cost_usd"), 0.12), (("check_result", "cost_usd"), "NaN"),
-                (("check_result", "sentence_findings"), []), (("check_result", "sentence_findings"), None),
-                (("retraction", "clean"), False), (("retraction", "date"), CHECKED),
-                (("retraction", "notices"), ["correction:10.1/x"]), (("retraction", "evidence"), []),
-                (("retraction", "error"), "failed"), (("check_result",), 5), (("retraction",), None)):
-            with self.subTest(path=path, value=value):
-                self.assertFalse(self.matches(self.changed(*path, value=value)))
-
-    def test_every_required_finding_must_be_there_once_and_pass(self):
-        for where in (("checklist_findings",), ("check_result", "checklist_findings")):
-            rows = self.approval[where[0]] if len(where) == 1 else self.approval[where[0]][where[1]]
-            for index, row in enumerate(rows):
-                others = rows[:index] + rows[index + 1:]
-                for name, changed in (("omit", others), ("repeat", [*rows, row]),
-                                      ("fail", [*others, dict(row, status="fail")]),
-                                      ("not-applicable", [*others, dict(row, status="not-applicable")]),
-                                      ("no reason", [*others, dict(row, reason=" ")])):
-                    with self.subTest(where=where[0], number=row["number"], change=name):
-                        self.assertFalse(self.matches(self.changed(*where, value=changed)))
-
-    def test_changed_unsigned_or_missing_files_do_not_match(self):
-        signed = self.card.read_bytes()
-        for name, data in (("a byte", signed + b" "), ("a revision", signed.replace(b"rev: 1,", b"rev: 2,")),
-                           ("a date", signed.replace(LOOKED_UP.encode(), CHECKED.encode())),
-                           ("unsigned", signed.replace(b'"fake-opus-v1"', b'""')), ("not a card", b"\xff")):
-            with self.subTest(name):
-                self.assertNotEqual(data, signed)
-                self.card.write_bytes(data)
-                self.assertFalse(approval_matches(self.card, self.sidecar))
-        self.card.write_bytes(signed)
-        self.sidecar.write_text("{", encoding="utf-8")
-        self.assertFalse(approval_matches(self.card, self.sidecar))
-        self.sidecar.unlink()
-        self.assertFalse(approval_matches(self.card, self.sidecar))
 
 
 class MechanicalAdapter(CurateCase):

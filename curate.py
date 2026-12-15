@@ -13,12 +13,9 @@ from collections.abc import Callable
 from contextlib import contextmanager
 import csv
 from dataclasses import dataclass, replace
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 import fcntl
 from functools import cached_property
-import glob
-import io
-from itertools import chain, combinations, product
 import json
 import os
 from pathlib import Path
@@ -30,36 +27,36 @@ from tempfile import TemporaryDirectory
 import time
 import tomllib
 
+from approval import (
+    approval_document, approval_matches, passed_finding, require_approval, script_findings, sign_card,
+    signing_finding, stamp_lookup_date, stored_check, with_lookup_date,
+)
 from attempts import attempt_file, card_stem, first_attempt_recorded
 from check import (
-    INDEPENDENT_FINDINGS, NEVER_LAUNCHED, RETRACTION_LINE, SIGNATURE_KEYS, WORKSHOP_FAULTS, CheckFailed,
-    CheckResult, Verdict, card_digest, check_card, check_settings, checklist_row, final_checklist, read_card,
-    rows_of, sentence_row, sentence_row_problems, signature_value_span, signed_card_digest,
-    single_line_value, split_lines, verdict_problems,
+    NEVER_LAUNCHED, WORKSHOP_FAULTS, CheckFailed, CheckResult, check_card, check_settings, read_card,
+    sentence_row_problems, single_line_value,
+)
+from curation_files import (
+    DISCARD, PASS, REWRITE, SURPLUS, CheckLog, Dossier, Notes, Shelf, read_text, write_json,
 )
 from draft import (
-    FIELDS, INTERRUPTED, RUNTIME_VARS, DraftAttempt, backend_error, contains_secret, parse_answer, ron_str,
+    FIELDS, INTERRUPTED, RUNTIME_VARS, DraftAttempt, backend_error, contains_secret, parse_answer,
     run_attempt, secrets, skeleton,
 )
 from harvest import csv_list
 import measures
-from retraction import RetractionResult, is_date, retraction
-from shortlist import SLICE_TIER, positive_int, rank_key, read_candidates
+from retraction import retraction
+from selection import SELECTED_TIER, choose, count_for_tag, field_limits, ratios, read_profile
+from shortlist import positive_int, rank_key, read_candidates
 from sources import (
-    DIGEST, SourceClient, atomic_write, load_bundle, lookup_date, request_delay, source_bundle,
-    urlopen_fetch,
+    SourceClient, atomic_write, load_bundle, lookup_date, request_delay, source_bundle, urlopen_fetch,
 )
 
 
 ROOT = Path(__file__).resolve().parent
-PASS, REWRITE, DISCARD, SURPLUS = "pass", "rewrite", "discard", "surplus"
 FAILED_OUTCOME = {1: REWRITE, 2: DISCARD}  # the first failure earns the one rewrite
-SELECTED_TIER = int(SLICE_TIER)
 MECHANICAL_TIMEOUT_S = 1800  # `cargo run` may first have to build the checker
 CARGO_VARS = ("CARGO_HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CARGO_TARGET_DIR", "TMPDIR")
-
-APPROVAL_KEYS = ("card_id", "rev", "card_digest", "signed_card_digest", "bundle_digest", "draft_model",
-                 "check_result", "retraction", "mechanical_pass", "checklist_findings")
 
 # Safe, fixed texts that replace or describe what must not be copied.
 WITHHELD_FINDING = "finding withheld: it contains credential-shaped text"
@@ -67,16 +64,8 @@ WITHHELD_CHECK = "check result withheld: it contains credential-shaped text"
 DRAFT_DRIFT = "the card file differs from its recorded draft and source record"
 OTHER_BUNDLE = "the rewrite did not use the first attempt's source bundle"
 
-# Lines of a card as `draft.skeleton` writes them; text values are escaped onto their own line.
-FIELD_LINE = re.compile(r"^ +field: ([A-Z]{3}),$", re.M)
-TIER_LINE = re.compile(r"^ +tier: ([0-9]+),$", re.M)
-TAGS_LINE = re.compile(r'^ +tags: \[("[^\n]*")\],$', re.M)
-AREA_LINE = re.compile(r"^ +area: (\w+),$", re.M)
-EFFECTS_LINE = re.compile(r"^ +effects: \[(.*)\],$", re.M)
+# As `draft.skeleton` writes it.
 LICENCE_SEEN_LINE = re.compile(r'^ +licence_seen_on: "([0-9-]{10})",$', re.M)
-BENCH_DAY_FIELDS = re.compile(r"BenchDayDiscount\(fields: \[([A-Z, ]*)\]")
-HEADROOM = "Headroom("
-PER_MENDING = "RemainingPerMending("
 
 
 class CurationError(Exception):
@@ -93,14 +82,6 @@ class CheckUnavailable(CurationError):
 
 class MechanicalCheckUnavailable(CurationError):
     """`packsmith check` gave no verdict, which says nothing about the card."""
-
-
-class SelectionUnsupported(CurationError):
-    """No selection rules exist yet for this request."""
-
-
-class ApprovalInvalid(ValueError):
-    """An approval cannot be made from, or does not prove, these card bytes."""
 
 
 # --- One card: at most one rewrite.
@@ -144,22 +125,6 @@ class CurateOutcome:
     draft_count: int
     check_count: int
     cost_usd: Decimal | None
-
-
-def stamp_lookup_date(card_path, looked_up_on):
-    """Write the clean look-up date into the unsigned card, the last provenance before its check."""
-    text = card_path.read_bytes().decode("utf-8")
-    stamped = with_lookup_date(text, looked_up_on)
-    if stamped != text:
-        atomic_write(card_path, stamped)
-
-
-def with_lookup_date(text, looked_up_on):
-    lines = list(RETRACTION_LINE.finditer(text))
-    if len(lines) != 1:
-        raise CurationError("card needs exactly one retraction_checked_on line")
-    start, end = lines[0].span(1)
-    return text[:start] + looked_up_on + text[end:]
 
 
 def draft_findings(attempt, bundle_digest):
@@ -280,410 +245,12 @@ def rejected(attempt, reason, lookup, record):
     return outcome_of([review])
 
 
-# --- The selection: checklist item 24.
-
-@dataclass(frozen=True)
-class CardProfile:
-    """What the pack ratios need from a card; `uses` pairs each area with its effects."""
-    card_id: str
-    field: str
-    tier: int
-    tags: tuple[str, ...]
-    uses: tuple[tuple[str, str], ...]
-
-    @property
-    def primary_tag(self):
-        return self.tags[0]
-
-    def uses_in(self, area):
-        return sum(used == area for used, _ in self.uses)
-
-    def uses_with(self, effect):
-        return sum(effect in effects for _, effects in self.uses)
-
-    def discounts_bench_days_of(self, field):
-        return any(field in fields.split(", ")
-                   for _, effects in self.uses for fields in BENCH_DAY_FIELDS.findall(effects))
-
-
-@dataclass(frozen=True)
-class FieldLimits:
-    """Caps per field and tier over the whole pack (V3 pack 3.6 check 1, fiction 6.3 and 7.4)."""
-    bench_day_methods: int
-    people_uses_per_headroom: int
-    planet_uses_per_mending: int
-
-
-# M20 adds Engineering here, together with its link planning (`choose`'s `link_plan`).
-FIELD_LIMITS = {"PLA": FieldLimits(bench_day_methods=2, people_uses_per_headroom=4,
-                                   planet_uses_per_mending=4)}
-
-
-@dataclass(frozen=True)
-class Ratio:
-    name: str
-    count: int
-    allowed: int
-
-    @property
-    def holds(self):
-        return self.count <= self.allowed
-
-    def __str__(self):
-        return f"{self.name} {self.count} of at most {self.allowed}"
-
-
-@dataclass(frozen=True)
-class Selection:
-    chosen: tuple[CardProfile, ...]
-    short: dict[str, int]  # cards still missing, by tag
-
-
-def read_profile(text):
-    areas, effects = AREA_LINE.findall(text), EFFECTS_LINE.findall(text)
-    if len(areas) != len(effects):
-        raise CurationError("card use rows are unreadable")
-    return CardProfile(
-        card_id=read_card(text.encode("utf-8")).card_id,
-        field=single_line_value(FIELD_LINE, text, "field"),
-        tier=int(single_line_value(TIER_LINE, text, "tier")),
-        tags=tuple(json.loads(f"[{single_line_value(TAGS_LINE, text, 'tags')}]")),
-        uses=tuple(zip(areas, effects)))
-
-
-def field_limits(field):
-    if field not in FIELD_LIMITS:
-        raise SelectionUnsupported(f"no selection limits for field {field} yet")
-    return FIELD_LIMITS[field]
-
-
-def ratios(cards, field):
-    """The field's ratios over `cards` at the selected tier.
-
-    Bench-day Methods count whichever field the card has; Headroom counts on any use, against a
-    quarter of the People uses.
-    """
-    limits = field_limits(field)
-    in_tier = [card for card in cards if card.tier == SELECTED_TIER]
-    own = [card for card in in_tier if card.field == field]
-    people, planet = (sum(card.uses_in(area) for card in own) for area in ("People", "Planet"))
-    return (
-        Ratio(f"{field} bench-day Methods", sum(card.discounts_bench_days_of(field) for card in in_tier),
-              limits.bench_day_methods),
-        Ratio("Headroom uses", sum(card.uses_with(HEADROOM) for card in own),
-              people // limits.people_uses_per_headroom),
-        Ratio("per-Mending Planet uses", sum(card.uses_with(PER_MENDING) for card in own),
-              planet // limits.planet_uses_per_mending))
-
-
-def ratios_hold(cards, field):
-    return all(ratio.holds for ratio in ratios(cards, field))
-
-
-def count_for_tag(cards, field, tag):
-    return sum(card.field == field and card.tier == SELECTED_TIER and card.primary_tag == tag
-               for card in cards)
-
-
-def ranked_subsets(ranks, places):
-    """Every choice of at most `places` of these ranks, the empty one included."""
-    return list(chain.from_iterable(combinations(ranks, size) for size in range(places + 1)))
-
-
-def choose(approved, field, tags, keep_per_tag, existing_cards, link_plan=None):
-    """The best-ranked combination that fills the most places inside the field's ratios.
-
-    `approved` are the passing cards in ranked order and `existing_cards` the signed ones, which
-    keep their places and count in the ratios. Both are `CardProfile`s.
-    """
-    if link_plan is not None:
-        raise SelectionUnsupported("link planning is not available yet")
-    if not ratios_hold(existing_cards, field):
-        raise CurationError(f"the approved cards already break the {field} ratios")
-    places = {tag: max(0, keep_per_tag - count_for_tag(existing_cards, field, tag)) for tag in tags}
-    choices = [ranked_subsets([rank for rank, card in enumerate(approved)
-                               if count_for_tag([card], field, tag)], places[tag]) for tag in places]
-    candidates = (sorted(chain.from_iterable(choice)) for choice in product(*choices))
-    best = min((ranks for ranks in candidates
-                if ratios_hold([*existing_cards, *(approved[rank] for rank in ranks)], field)),
-               key=lambda ranks: (-len(ranks), ranks))
-    chosen = tuple(approved[rank] for rank in best)
-    return Selection(chosen, {tag: wanted - count_for_tag(chosen, field, tag)
-                              for tag, wanted in places.items()})
-
-
-# --- Signing, and the Task 7 approval that binds the signed bytes to their evidence.
-
-def sign_card(data, reviewed_by, reviewed_on):
-    """The card bytes with only the two signature values set; everything else is kept."""
-    values = dict(zip(SIGNATURE_KEYS, (reviewed_by, reviewed_on), strict=True))
-    signed = b"".join(signed_line(line, values) for line in split_lines(data))
-    if card_digest(signed) != card_digest(data):
-        raise ApprovalInvalid("signing changed more than the signature values")
-    return signed
-
-
-def signed_line(line, values):
-    for key, value in values.items():
-        if span := signature_value_span(line, key):
-            return line[:span[0]] + value.encode("utf-8") + line[span[1]:]
-    return line
-
-
-def stored_check(data):
-    """The CheckResult a JSON object holds; the row rules are check.py's own."""
-    try:
-        cost = data["cost_usd"]
-        return CheckResult(**{
-            **data, "cost_usd": None if cost is None else Decimal(cost),
-            "sentence_findings": rows_of(data["sentence_findings"], sentence_row),
-            "checklist_findings": rows_of(data["checklist_findings"], checklist_row)})
-    except (TypeError, KeyError, ValueError, InvalidOperation) as error:
-        raise ApprovalInvalid("not a check result") from error
-
-
-def stored_retraction(data):
-    try:
-        return RetractionResult(**{**data, "notices": tuple(data["notices"]),
-                                   "evidence": tuple(data["evidence"])})
-    except (TypeError, KeyError) as error:
-        raise ApprovalInvalid("not a retraction result") from error
-
-
-def require_passing_check(card, check):
-    """`final_checklist` binds the check to the card; this adds what makes the check itself whole."""
-    verdict = Verdict(check.sentence_findings, check.checklist_findings)
-    if (check.passed is not True or check.error is not None or verdict_problems(verdict, card.primer)
-            or check.attempt not in FAILED_OUTCOME or not isinstance(check.model, str)
-            or not check.model.strip() or not is_date(check.date)
-            or not isinstance(check.bundle_digest, str) or not DIGEST.fullmatch(check.bundle_digest)
-            or (check.cost_usd is not None and not check.cost_usd.is_finite())):
-        raise ApprovalInvalid("the independent check is not a complete pass")
-
-
-def require_clean_lookup(card, lookup):
-    evidenced = bool(lookup.evidence) and all(isinstance(item, str) and item for item in lookup.evidence)
-    if (lookup.clean is not True or lookup.date != card.retraction_checked_on or lookup.notices
-            or lookup.error is not None or not evidenced):
-        raise ApprovalInvalid("the retraction look-up is not clean or has another date")
-
-
-def require_drafter(card, draft_model):
-    line = f"drafted_by: {ron_str(draft_model)},"
-    if not draft_model.strip() or [row.strip() for row in card.text.split("\n")].count(line) != 1:
-        raise ApprovalInvalid("the draft model is not the card's drafted_by")
-
-
-def approval_document(data, draft_model, check, lookup, other_findings):
-    """The Task 7 sidecar for this checked card, or a ValueError saying what is missing."""
-    card = read_card(data)
-    require_passing_check(card, check)
-    require_clean_lookup(card, lookup)
-    require_drafter(card, draft_model)
-    findings = final_checklist(card, check, other_findings)
-    signed = sign_card(data, check.model, check.date)
-    values = (card.card_id, card.rev, card.digest, signed_card_digest(signed), check.bundle_digest,
-              draft_model, check.to_dict(), lookup.to_dict(), True, findings)
-    return dict(zip(APPROVAL_KEYS, values, strict=True))
-
-
-def canonical(value):
-    """Text that tells `true` from `1`, which Python's `==` does not."""
-    return json.dumps(value, sort_keys=True)
-
-
-def require_approval(signed, approval):
-    """Refuse unless the sidecar is exactly the one its own evidence gives for these signed bytes."""
-    if not isinstance(approval, dict) or set(approval) != set(APPROVAL_KEYS):
-        raise ApprovalInvalid("the approval does not have exactly the agreed keys")
-    check, lookup = stored_check(approval["check_result"]), stored_retraction(approval["retraction"])
-    rows = rows_of(approval["checklist_findings"], checklist_row)
-    others = [row for row in rows if row["number"] not in INDEPENDENT_FINDINGS]
-    expected = approval_document(signed, approval["draft_model"], check, lookup, others)
-    if sign_card(signed, check.model, check.date) != signed:
-        raise ApprovalInvalid("the card is not signed with the check's model and date")
-    in_order = {**approval, "checklist_findings": sorted(rows, key=lambda row: row["number"])}
-    if canonical(in_order) != canonical(expected):
-        raise ApprovalInvalid("the approval does not agree with its card and evidence")
-
-
-def approval_matches(card_path, approval_path):
-    """True when the sidecar proves these exact signed card bytes under the Task 7 contract."""
-    try:
-        require_approval(Path(card_path).read_bytes(), json.loads(Path(approval_path).read_bytes()))
-    except (OSError, ValueError, AttributeError, RecursionError):
-        return False
-    return True
-
-
-def passed_finding(number, reason):
-    return {"number": number, "status": "pass", "reason": reason}
-
-
-def script_findings(bundle):
-    """Findings 5, 6 and 14-16, proved by `RecordedDraft.drift`.
-
-    A card that passed the mechanical step is byte for byte what the script renders from the
-    harvested record, so these facts are the record's own.
-    """
-    harvested = bundle.licence_evidence.get("datestamp") or "an unrecorded day"
-    licence = bundle.source_licence or "not stated"
-    return [
-        passed_finding(5, "Year, venue, status and DOI are rendered by script from the harvested record."),
-        passed_finding(6, f"The link is the free arXiv page {bundle.source_urls[0]}."),
-        passed_finding(14, f"Metadata licence {bundle.metadata_licence}; paper licence {licence}, "
-                           f"as harvested (record dated {harvested})."),
-        passed_finding(15, "The stored abstract is the harvested abstract, character for character."),
-        passed_finding(16, "The credit line is rendered by script from the record's authors, source and licence."),
-    ]
-
+# --- The run over one field.
 
 def selection_finding(selected, field):
     return passed_finding(24, f"{field} tier {SELECTED_TIER} with this selection: "
                               + "; ".join(map(str, ratios(selected, field))) + ".")
 
-
-def signing_finding(check):
-    return passed_finding(25, f"Mechanical check, independent check ({check.model}, {check.date}) and "
-                              f"retraction look-up all passed for {check.card_digest}.")
-
-
-# --- What is kept on disk.
-
-def read_text(path):
-    return path.read_bytes().decode("utf-8")
-
-
-def write_json(path, value):
-    atomic_write(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
-
-
-class Shelf:
-    """One field's card folders. `packsmith build` reads only the active one."""
-
-    ACTIVE, PENDING, REJECTED = "", "pending", "rejected"
-
-    def __init__(self, cards_src, field):
-        self.base = cards_src / field
-
-    def path(self, card_id, folder, suffix):
-        return self.base / folder / (card_stem(card_id) + suffix)
-
-    def files(self, card_id, folder):
-        """The card's files, the card itself last."""
-        found = (self.base / folder).glob(glob.escape(card_stem(card_id)) + ".*")
-        return sorted(found, key=lambda path: (path.suffix == ".ron", path.name))
-
-    def gather(self, card_id, target):
-        """Move every file of the card to `target`.
-
-        The card moves last, so a card in the active folder always has its proof beside it and an
-        interrupted move is finished by the next call.
-        """
-        destination = self.base / target
-        destination.mkdir(parents=True, exist_ok=True)
-        for folder in (self.ACTIVE, self.PENDING, self.REJECTED):
-            if folder == target:
-                continue
-            for path in self.files(card_id, folder):
-                if (destination / path.name).exists():
-                    raise CurationError(f"{path.name} exists in two card folders")
-                path.replace(destination / path.name)
-
-    def holds_approval(self, card_id):
-        return all(self.path(card_id, self.ACTIVE, suffix).exists() for suffix in (".ron", ".approval.json"))
-
-
-class Notes:
-    """A card's notes file: the state on its first line, then dated entries."""
-
-    def __init__(self, path):
-        self.path = path
-
-    def lines(self):
-        return read_text(self.path).split("\n") if self.path.exists() else [""]
-
-    def set_state(self, state):
-        self._write([f"state: {state}", *self.lines()[1:]])
-
-    def add_once(self, heading, day, entries):
-        """Append an entry, unless one with this heading is already there."""
-        lines = self.lines()
-        if any(line.startswith(f"## {heading} ") for line in lines):
-            return
-        # One line per entry: a finding cannot start a heading of its own.
-        bullets = [f"- {' '.join(entry.split())}" for entry in entries]
-        self._write([*lines, f"## {heading} {day}", "", *bullets, ""])
-
-    def _write(self, lines):
-        text = "\n".join(lines)
-        if not self.path.exists() or read_text(self.path) != text:
-            atomic_write(self.path, text)
-
-
-class CheckLog:
-    """`reports/checks.tsv`: one row per attempt, replaced and never repeated."""
-
-    def __init__(self, path):
-        self.path = path
-
-    def rows(self):
-        if not self.path.exists():
-            return []
-        measures.check_entries(self.path)  # refuses a malformed or inconsistent log
-        return list(measures.rows(self.path, *measures.CHECK_COLUMNS))
-
-    def record(self, row):
-        key = (row["card"], row["attempt"])
-        rows = self.rows()
-        kept = [dict(row) if (old["card"], old["attempt"]) == key else old for old in rows]
-        if row not in kept:
-            kept.append(row)
-        if kept != rows:
-            self._write(kept)
-
-    def final_row(self, card_id):
-        """The card's last row once its outcome is settled, else None."""
-        rows = [row for row in self.rows() if row["card"] == card_id]
-        return rows[-1] if rows and rows[-1]["outcome"] != REWRITE else None
-
-    def _write(self, rows):
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        buffer = io.StringIO()
-        writer = csv.DictWriter(buffer, measures.CHECK_COLUMNS, delimiter="\t", lineterminator="\n")
-        writer.writeheader()
-        writer.writerows(rows)
-        atomic_write(self.path, buffer.getvalue())
-
-
-class Dossier:
-    """A card's recorded look-up and reviews, kept beside it so that nothing is asked twice."""
-
-    def __init__(self, path, card_id):
-        self.path = path
-        self.data = (json.loads(path.read_bytes()) if path.exists()
-                     else {"card_id": card_id, "retraction": None, "reviews": []})
-
-    def lookup(self):
-        recorded = self.data["retraction"]
-        return None if recorded is None else stored_retraction(recorded)
-
-    def review(self, number):
-        return next((review for review in self.data["reviews"] if review["attempt"] == number), None)
-
-    def add(self, review, lookup):
-        number = review.attempt.attempt
-        if self.review(number) is not None:
-            return
-        self.data["retraction"] = None if lookup is None else lookup.to_dict()
-        self.data["reviews"].append({
-            "attempt": number, "outcome": review.outcome, "findings": list(review.findings),
-            "mechanical_pass": review.mechanical_pass,
-            "check_result": None if review.check is None else review.check.to_dict()})
-        write_json(self.path, self.data)
-
-
-# --- The run over one field.
 
 @dataclass(frozen=True)
 class Services:
