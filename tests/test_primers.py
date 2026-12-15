@@ -341,8 +341,22 @@ class CardText(unittest.TestCase):
         candidate = work_row(fake_work("verified_pd"))  # beside "The Count"
         self.answer["part_a"]["matters"] = "The count of tides matters."
         self.assertEqual(mention_findings(candidate, self.answer), [])
-        self.answer["part_a"]["matters"] = "The Count matters."
-        self.assertRegex(mention_findings(candidate, self.answer)[0], "'The Count'")
+
+    def test_a_founding_name_is_found_with_its_article_in_either_case(self):
+        beside_the_count, beside_another = (work_row(fake_work(case)) for case in ("verified_pd", "facts_only"))
+        for text, mention in (("The Count matters.", "The Count"),
+                              ("Like the Count, the machine adds up tides.", "the Count")):
+            with self.subTest(text, beside="its own card"):
+                self.answer["part_a"]["matters"] = text
+                self.assertEqual(mention_findings(beside_the_count, self.answer),
+                                 [f"the text names the Founding card it stands beside: '{mention}'"])
+            with self.subTest(text, beside="another card"):
+                self.assertEqual(mention_findings(beside_another, self.answer),
+                                 [f"the text uses the fictional name '{mention}'"])
+        for ordinary in ("the count of tides", "The count of tides", "THE COUNT", "breathe Count"):
+            with self.subTest(ordinary):
+                self.answer["part_a"]["matters"] = ordinary
+                self.assertEqual(mention_findings(beside_the_count, self.answer), [])
 
 
 class FivePrimers(unittest.TestCase):

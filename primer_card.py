@@ -75,17 +75,30 @@ def shipped_texts(answer):
             answer["part_d"]["name"]]
 
 
+def mention_of(name, text):
+    """The words of the text that are this name, or None.
+
+    Case matters: "the count" and "still air" are ordinary words, "The Count" is a name. Only a leading
+    article may change its case, because inside a sentence it is "the Count".
+    """
+    pattern = re.escape(name)
+    if name.startswith("The "):
+        pattern = "[Tt]" + pattern[1:]
+    found = re.search(rf"\b{pattern}\b", text)
+    return found and found[0]
+
+
 def mention_findings(candidate, answer):
     """A Primer is a classic on a related question: it never names its Founding card or the world's craft."""
     text = "\n".join(map(joined, shipped_texts(answer)))
     own_name = topic_of(candidate).founding_name
-    # Case matters in a name: "the count" and "still air" are ordinary words, "The Count" is a name.
     # Every finding quotes the words, because the rewrite is told nothing else about them.
+    own_mentions = filter(None, [mention_of(own_name, text)])
     findings = [f"the text names the Founding card it stands beside: {mention!r}"
-                for mention in (*re.findall(rf"\b{re.escape(own_name)}\b", text)[:1],
-                                *dict.fromkeys(FOUNDING_ID.findall(text)))]
-    findings += [f"the text uses the fictional name {name!r}" for name in read_text(FICTIONAL_NAMES_PATH).splitlines()
-                 if name and name != own_name and re.search(rf"\b{re.escape(name)}\b", text)]
+                for mention in (*own_mentions, *dict.fromkeys(FOUNDING_ID.findall(text)))]
+    other_names = (name for name in read_text(FICTIONAL_NAMES_PATH).splitlines() if name and name != own_name)
+    findings += [f"the text uses the fictional name {mention!r}" for name in other_names
+                 if (mention := mention_of(name, text))]
     if world := WORLD.search(text):
         findings.append(f"the text mentions the world of the game ({world[0]})")
     return findings
