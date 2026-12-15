@@ -82,6 +82,11 @@ UNAVAILABLE = "check tool or private staging unavailable"
 MALFORMED_ROW = "a finding row has missing, extra or mistyped keys"
 TEXT_TOO_LONG = f"a finding reason or source location is longer than {MAX_FINDING_TEXT_CHARS} characters"
 NOT_SUCCESS = "check run did not report success"
+BUDGET_EXHAUSTED = "Packsmith budget exhausted, ask the owner before continuing"
+BUDGET_UNAVAILABLE = "Packsmith budget unavailable"
+# The workshop, not the card, is at fault: such a result says nothing about the card.
+WORKSHOP_FAULTS = frozenset({NO_CAP, UNSUPPORTED_CLAUDE, UNAVAILABLE, BUDGET_EXHAUSTED,
+                             BUDGET_UNAVAILABLE})
 
 SIGNATURE_KEYS = ("reviewed_by", "reviewed_on")
 # <indent>reviewed_by: "<printable ASCII without quote or backslash>",<LF>
@@ -516,9 +521,9 @@ def launch(settings, name, brief, sensitive, run):
                     settings.budget.settle(reservation, cost)
             return Outcome(completed.returncode, unsafe, report)
     except Exhausted as error:
-        raise CheckFailed("Packsmith budget exhausted, ask the owner before continuing") from error
+        raise CheckFailed(BUDGET_EXHAUSTED) from error
     except (sqlite3.Error, ArithmeticError) as error:
-        raise CheckFailed("Packsmith budget unavailable") from error
+        raise CheckFailed(BUDGET_UNAVAILABLE) from error
     except subprocess.TimeoutExpired as error:
         raise CheckFailed("timeout") from error
     except UnicodeError as error:

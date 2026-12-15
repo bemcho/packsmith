@@ -546,6 +546,25 @@ class DraftTests(unittest.TestCase):
             self.assertIn("## draft 1 ", log)
             self.assertIn("## draft 2 ", log)
 
+    def test_only_a_rewrite_is_told_the_findings_and_before_the_quoted_source(self):
+        finding = 'checklist 10: unfair to "earlier" work'
+        prompts = []
+
+        def run(argv, input, **kwargs):
+            prompts.append(input)
+            return fake_codex()(argv)
+
+        with TemporaryDirectory() as root, patch("draft.subprocess.run", run):
+            folder = Path(root)
+            run_attempt(CARD, CANDIDATES, folder, folder / "drafts", config(), DAY)
+            run_attempt(CARD, CANDIDATES, folder, folder / "drafts", config(), DAY, rewrite=True,
+                        findings=(finding,))
+        first, second = prompts
+        self.assertNotIn("Findings on the earlier draft", first)
+        self.assertIn(json.dumps([finding]), second)
+        self.assertLess(second.index(json.dumps([finding])), second.index("### Read-only facts"))
+        self.assertEqual(first.partition("### Read-only facts")[2], second.partition("### Read-only facts")[2])
+
     def test_no_answer_still_reserves_an_attempt(self):
         with TemporaryDirectory() as root:
             cli(root, fake_codex(""))

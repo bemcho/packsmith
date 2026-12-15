@@ -128,7 +128,13 @@ python3 curate.py --candidates candidates/pla.tsv --field PLA --tags weather,cli
 python3 measures.py checks reports/checks.tsv
 ```
 
-Curation uses the existing first attempt and allows one rewrite and re-check. Keep two passing cards per tag under the pack ratios. If a tag is short, run another shortlist, source and draft round for that tag.
+Add `--config "$profile"` for a live run. Without `--game`, the game checkout is `PACKSMITH_GAME`, else the sibling `../aetherfall`. `--root` (default `.`) is the workshop folder.
+
+Curation uses the existing first attempt and never drafts one. A source fault or a retraction look-up that is not clean (a failed look-up included) discards the card with no rewrite. A missing answer, a mechanical finding or a failed independent check gets one rewrite, which is told the findings, and one re-check. The mechanical step also renders the card again from its recorded answer and harvested record, and refuses a card that differs, so a draft cannot be repaired by hand.
+
+Passing cards wait in `cards-src/<FIELD>/pending/`. The command keeps two per primary tag, tier 2 only, in shortlist rank order: the combination that fills the most places with at most two Methods that discount the field's bench-days, at most one `Headroom` for every four People uses and at most one per-Mending effect for every four Planet uses. Signing sets only `reviewed_by` and `reviewed_on`, writes `<file>.approval.json`, marks the notes `state: approved` and moves the card to `cards-src/<FIELD>/`. Once every tag is full, the passing cards left over go to `rejected/` as `surplus`. Only `PLA` has limits so far (`FIELD_LIMITS` in `curate.py`).
+
+It prints `curate: N approved, M short` and exits 0 when nothing is short, 1 when a tag is short and 2 when the run had to stop. If a tag is short, run another shortlist, source and draft round for that tag, then run the command again: signed cards keep their places, and cards left in `pending/` are considered with the new ones. Each card keeps its look-up and reviews in `<file>.evidence.json`, so a rerun repeats no check and adds no row to `reports/checks.tsv`. A run stops, and charges no card for it, when the check could not start (no cap, an exhausted budget, a missing tool), `packsmith check` gave no verdict, or a signed card no longer matches its approval.
 
 ### 14. Draft and check the five Primers
 
