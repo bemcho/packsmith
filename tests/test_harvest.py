@@ -170,6 +170,8 @@ class Harvest(unittest.TestCase):
     def test_a_server_that_stays_busy_ends_the_run_with_set_and_token(self):
         calls, sleeps = [], []
         busy = [HTTPError("", 503, "", {"Retry-After": "20"}, None) for _ in range(50)]
+        for error in busy:
+            self.addCleanup(error.close)  # the harvest closes only those it is given
         with tempfile.TemporaryDirectory() as root:
             config = test_config(["physics:astro-ph:EP"])
             args = parse_args(["--until", "2026-12-20", "--out", f"{root}/x.tsv"], config)
