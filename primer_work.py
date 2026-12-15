@@ -246,9 +246,10 @@ class SupportedWork:
 
 
 def supported_works(works, fetch):
-    """The works whose evidence suffices. A thin one is logged only, so better evidence can still bring it back.
+    """The works whose evidence suffices. A thin one is left out and logged only, so better evidence can bring it back.
 
-    So is one that lost its verified text: its text may only need a new address.
+    One that lost its verified text but has enough facts is still offered, with a warning: its text may
+    only need a new address.
     """
     supported = []
     for work in works:

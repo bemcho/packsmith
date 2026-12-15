@@ -95,7 +95,7 @@ class DraftAttempt:
     model: str | None = None
     error: str | None = None
     draft_runs: int = 0
-    service_failed: bool = False  # the service gave no answer that could be judged
+    service_failed: bool = False  # as in DraftResult; an empty or unreadable answer is not a service failure
 
 
 class AttemptRecordInvalid(ValueError):
