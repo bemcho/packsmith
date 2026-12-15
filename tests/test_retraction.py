@@ -10,7 +10,7 @@ from urllib.error import URLError
 import retraction
 from retraction import (
     DISAGREEMENT, FETCH_FAILED, INCOMPLETE, INVALID_ARXIV_RECORD, INVALID_DOI, MALFORMED,
-    NO_RECORD, OTHER_WORK, UNSAFE, WITHHELD, is_date, normalize_doi, updates_url, works_url,
+    NO_RECORD, NOT_HELD, OTHER_WORK, UNSAFE, WITHHELD, is_date, normalize_doi, updates_url, works_url,
 )
 from sources import NotFound, TransportFailed
 
@@ -161,7 +161,7 @@ class Retraction(unittest.TestCase):
             "not_json": ((), MALFORMED),
             "status_failed": ((), MALFORMED),
             "wrong_work": ((), OTHER_WORK),
-            "incomplete": ((), INCOMPLETE),
+            "incomplete": ((notice("correction"),), INCOMPLETE),
             "unrelated_item": ((), OTHER_WORK),
             "bad_notice_type": ((), MALFORMED),
         }
@@ -249,6 +249,66 @@ class Retraction(unittest.TestCase):
 
                 result = retraction.retraction(dict(CANDIDATES["arxiv_with_doi"]), fetch, TODAY)
                 self.assertEqual((result.clean, result.date, result.error), (False, None, FETCH_FAILED))
+
+    def test_only_a_lookup_without_notice_or_usable_answer_is_unanswered(self):
+        no_answer = {"fetch_failed", "forward_failed", "both_failed", "not_json", "status_failed",
+                     "wrong_work", "unrelated_item", "bad_notice_type"}
+        for case in FIXTURE["cases"]:
+            with self.subTest(case):
+                self.assertEqual(look_up("arxiv_with_doi", case)[0].unanswered, case in no_answer)
+        for name in ("arxiv_flag_unreadable", "arxiv_bad_doi", "primer_no_record", "arxiv_no_doi"):
+            with self.subTest(name):
+                self.assertFalse(look_up(name)[0].unanswered)
+        self.assertFalse(look_up("arxiv_withdrawn_with_doi", "both_failed")[0].unanswered)
+        seen = {"forward": ["retraction"], "reverse": {"fault": "transport"}}
+        result, _ = look_up("arxiv_with_doi", seen)
+        self.assertEqual((result.unanswered, result.notices), (False, (notice("retraction"),)))
+
+    def test_a_valid_notice_beside_an_unusable_entry_still_rejects(self):
+        bad_entries = {"not an object": "busy", "no type": {"DOI": notice_doi(1)},
+                       "no DOI": listed_update("correction")}
+        for name, bad_entry in bad_entries.items():
+            for position in (0, 1):
+                with self.subTest(name, position=position):
+                    work = work_reply(["retraction"])
+                    work["message"]["updated-by"].insert(position, bad_entry)
+                    self.assert_retraction_seen(work, updates_reply([]), MALFORMED)
+        another_work = {"DOI": notice_doi(1), "update-to": [listed_update("correction", "10.9999/another.work")]}
+        for name, bad_item, error in (("not an object", "busy", MALFORMED),
+                                      ("no updates", {"DOI": notice_doi(1)}, OTHER_WORK),
+                                      ("another work", another_work, OTHER_WORK)):
+            with self.subTest(f"reverse view: {name}"):
+                updates = updates_reply(["retraction"])
+                updates["message"]["items"].insert(0, bad_item)
+                updates["message"]["total-results"] = 2
+                self.assert_retraction_seen(work_reply([]), updates, error)
+        with self.subTest("unusable update in the notice's own item"):
+            updates = updates_reply(["retraction"])
+            updates["message"]["items"][0]["update-to"].insert(0, "busy")
+            self.assert_retraction_seen(work_reply([]), updates, MALFORMED)
+
+    def assert_retraction_seen(self, work, updates, error):
+        replies = {works_url(DOI): work, updates_url(DOI): updates}
+        result = retraction.retraction(dict(CANDIDATES["arxiv_with_doi"]),
+                                       lambda url: json.dumps(replies[url]), TODAY)
+        self.assertEqual((result.notices, result.error), ((notice("retraction"),), error))
+        self.assertEqual((result.clean, result.date, result.unanswered), (False, None, False))
+
+    def test_the_notices_of_another_work_are_not_kept(self):
+        result = retraction.retraction(
+            dict(CANDIDATES["arxiv_with_doi"]),
+            lambda url: json.dumps(work_reply(["retraction"], doi="10.9999/another.work")
+                                   if url == works_url(DOI) else updates_reply([])), TODAY)
+        self.assertEqual((result.notices, result.error, result.unanswered), ((), OTHER_WORK, True))
+
+    def test_a_doi_crossref_does_not_hold_is_an_answer(self):
+        def fetch(url):
+            if url == works_url(DOI):
+                raise NotFound("HTTP 404")
+            return FakeCrossref("clean")(url)
+
+        result = retraction.retraction(dict(CANDIDATES["arxiv_with_doi"]), fetch, TODAY)
+        self.assertEqual((result.clean, result.error, result.unanswered), (False, NOT_HELD, False))
 
     def test_secret_shaped_notices_are_withheld(self):
         with patch.dict(os.environ, {"ANTHROPIC_API_KEY": SENTINEL}):
