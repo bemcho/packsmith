@@ -52,6 +52,13 @@ class Lookup:
 
 
 @dataclass(frozen=True)
+class NoticeList:
+    """The notices one Crossref view names; with an `error` there may be more of them."""
+    notices: frozenset[str] = frozenset()
+    error: str | None = None
+
+
+@dataclass(frozen=True)
 class RetractionResult:
     clean: bool
     date: str | None
@@ -102,14 +109,14 @@ def updates_url(doi):
     return f"{CROSSREF_WORKS}?{query}"
 
 
-def notice(kind, notice_doi):
+def read_notice(kind, notice_doi):
     """`<type>:<DOI>` for one Crossref notice; the type is lower-cased with `_` for `-` and spaces."""
     if isinstance(kind, str):
         kind = kind.strip().lower().replace("-", "_").replace(" ", "_")
     notice_doi = normalize_doi(notice_doi)
     if not isinstance(kind, str) or not NOTICE_TYPE.fullmatch(kind) or notice_doi is None:
-        raise LookupFailed(MALFORMED)
-    return f"{kind}:{notice_doi}"
+        return NoticeList(error=MALFORMED)
+    return NoticeList(frozenset({f"{kind}:{notice_doi}"}))
 
 
 def fetch_message(fetch, url):
@@ -128,13 +135,19 @@ def fetch_message(fetch, url):
     return reply["message"]
 
 
-def entries(value):
-    """A Crossref list of objects; an absent list is empty."""
+def read_list(value, read_entry):
+    """What `read_entry` finds in a Crossref list of objects; an absent list is empty.
+
+    An unusable entry gives an error and never hides the notices beside it.
+    """
     if value is None:
-        return []
-    if not isinstance(value, list) or not all(isinstance(entry, dict) for entry in value):
-        raise LookupFailed(MALFORMED)
-    return value
+        return NoticeList()
+    if not isinstance(value, list):
+        return NoticeList(error=MALFORMED)
+    found = [read_entry(entry) if isinstance(entry, dict) else NoticeList(error=MALFORMED)
+             for entry in value]
+    return NoticeList(frozenset().union(*(part.notices for part in found)),
+                      next((part.error for part in found if part.error), None))
 
 
 def fetch_work(doi, fetch):
@@ -152,36 +165,37 @@ def forward_notices(doi, fetch):
     message = fetch_work(doi, fetch)
     if normalize_doi(message.get("DOI")) != doi:
         raise LookupFailed(OTHER_WORK)
-    return frozenset(notice(entry.get("type"), entry.get("DOI"))
-                     for entry in entries(message.get("updated-by")))
+    return read_list(message.get("updated-by"),
+                     lambda entry: read_notice(entry.get("type"), entry.get("DOI")))
 
 
-def updates_this_work(item, doi):
-    return [update for update in entries(item.get("update-to"))
-            if normalize_doi(update.get("DOI")) == doi]
+def item_notices(item, doi):
+    """The notices by which this item updates the work; an item that does not is the wrong answer."""
+    def read_update(update):
+        if normalize_doi(update.get("DOI")) != doi:
+            return NoticeList()
+        return read_notice(update.get("type"), item.get("DOI"))
+
+    found = read_list(item.get("update-to"), read_update)
+    return found if found.notices or found.error else NoticeList(error=OTHER_WORK)
 
 
 def reverse_notices(doi, fetch):
     """Notices found by asking Crossref for every work that updates this one."""
     message = fetch_message(fetch, updates_url(doi))
     items, total = message.get("items"), message.get("total-results")
+    found = read_list(items, lambda item: item_notices(item, doi))
     if not isinstance(items, list) or type(total) is not int or total != len(items):
-        raise LookupFailed(INCOMPLETE)
-    found = set()
-    for item in entries(items):
-        updates = updates_this_work(item, doi)
-        if not updates:
-            raise LookupFailed(OTHER_WORK)
-        found.update(notice(update.get("type"), item.get("DOI")) for update in updates)
-    return frozenset(found)
+        return NoticeList(found.notices, INCOMPLETE)
+    return found
 
 
 def attempted(look_up, doi, fetch):
-    """(notices, None) when the look-up completes, else (None, reason)."""
+    """The view's notices; a view that gave no usable reply has none, and the reason."""
     try:
-        return look_up(doi, fetch), None
+        return look_up(doi, fetch)
     except LookupFailed as failed:
-        return None, str(failed)
+        return NoticeList(error=str(failed))
 
 
 def crossref_lookup(doi, fetch):
@@ -189,15 +203,15 @@ def crossref_lookup(doi, fetch):
 
     The reverse view's error comes first, so `NOT_HELD` is reported only while Crossref answers.
     """
-    forward, forward_error = attempted(forward_notices, doi, fetch)
-    reverse, reverse_error = attempted(reverse_notices, doi, fetch)
-    seen = (forward or frozenset()) | (reverse or frozenset())
-    if forward is None or reverse is None:
-        return Lookup(notices=seen, error=reverse_error or forward_error)
-    if forward != reverse:
+    forward = attempted(forward_notices, doi, fetch)
+    reverse = attempted(reverse_notices, doi, fetch)
+    seen = forward.notices | reverse.notices
+    if error := reverse.error or forward.error:
+        return Lookup(notices=seen, error=error)
+    if forward.notices != reverse.notices:
         return Lookup(notices=seen, error=DISAGREEMENT)
     return Lookup(evidence=(f"crossref:works/{doi}", f"crossref:works?filter=updates:{doi}"),
-                  notices=forward)
+                  notices=seen)
 
 
 def arxiv_lookup(candidate):
