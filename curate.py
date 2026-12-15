@@ -3,9 +3,9 @@
 `python3 curate.py --candidates candidates/pla.tsv --field PLA --tags weather,climate,giant-planets
 --keep-per-tag 2` takes every shortlisted card with a recorded first attempt through the retraction
 look-up, the mechanical check and the independent check. A failure that the source allows gets one
-rewrite. Passing cards wait in `cards-src/<FIELD>/pending/` until a combination inside the field's
-pack ratios is chosen; only then are they signed. Every review is recorded beside its card, so a
-rerun repeats no call.
+rewrite. Passing cards wait unsigned in `cards-src/<FIELD>/pending/` until a combination inside the
+field's pack ratios fills every place; only then are its cards signed, all together. Every review is
+recorded beside its card, so a rerun repeats no call.
 """
 
 import argparse
@@ -74,6 +74,10 @@ class CurationError(Exception):
 
 class DraftUnavailable(CurationError):
     """A recorded attempt never ran to its end, which says nothing about the card."""
+
+
+class LookupUnavailable(CurationError):
+    """Crossref gave no usable answer, which says nothing about the card."""
 
 
 class CheckUnavailable(CurationError):
@@ -201,12 +205,25 @@ def require_finished(first_attempt):
             "unsigned card and notes it left, then run draft.py for this card again")
 
 
+def require_answered(card_id, lookup):
+    """Crossref being out is no evidence against the source, so the card waits for the next run."""
+    if lookup.unanswered:
+        raise LookupUnavailable(
+            f"{card_id}: {lookup_reason(lookup)}; the card was not judged, run curate.py again later")
+
+
 def require_started(rewrite):
-    """A rewrite without a model run is the workshop's fault and does not use up the card's one rewrite."""
+    """A rewrite without a model run is the workshop's fault and does not use up the card's one rewrite.
+
+    One stopped while it wrote its files can leave the first draft's backup, which would block the
+    next rewrite. The card may still be the same file as the backup, which `mv` refuses to overwrite.
+    """
     if rewrite.draft_runs == 0:
+        stem = card_stem(rewrite.card_id)
         raise DraftUnavailable(
             f"{rewrite.card_id}: the rewrite recorded no model run ({rewrite.error}); fix the cause, remove "
-            f"drafts/{card_stem(rewrite.card_id)}.2.* and run curate.py again")
+            f"drafts/{stem}.2.* and run curate.py again. If {stem}.ron.2.bak is beside the card, it is the "
+            f"first draft: before that run, delete {stem}.ron and rename the backup to {stem}.ron")
 
 
 def curate(candidate, first_attempt, draft, mechanical_check, check_model, retraction, record):
@@ -215,12 +232,13 @@ def curate(candidate, first_attempt, draft, mechanical_check, check_model, retra
     `draft(findings)` writes the one rewrite, `mechanical_check(attempt)` returns findings,
     `check_model(attempt)` a CheckResult and `retraction(candidate)` a RetractionResult.
     `record(review, lookup)` keeps each review before the next step. An attempt that never ran to
-    its end raises DraftUnavailable.
+    its end raises DraftUnavailable, and a look-up that Crossref did not answer LookupUnavailable.
     """
     require_finished(first_attempt)
     if first_attempt.bundle_digest is None:
         return rejected(first_attempt, f"no valid source: {first_attempt.error}", None, record)
     lookup = retraction(candidate)
+    require_answered(first_attempt.card_id, lookup)
     if not lookup.clean:
         return rejected(first_attempt, lookup_reason(lookup), lookup, record)
 
@@ -277,6 +295,13 @@ class RecordedDraft:
         looked_up_on = read_card(text.encode("utf-8")).retraction_checked_on
         rendered = skeleton(self.candidate, answer, self.attempt.model, seen_on, bundle=self.bundle)
         return () if text == with_lookup_date(rendered, looked_up_on) else (DRAFT_DRIFT,)
+
+
+@dataclass(frozen=True)
+class SignedCard:
+    """A card's signed bytes and the approval that proves them, before either is written."""
+    data: bytes
+    approval: dict
 
 
 class CardDesk:
@@ -341,17 +366,21 @@ class CardDesk:
         self.notes.add_once(f"check {review.attempt.attempt}", self.run.today(),
                             [f"outcome: {review.outcome}", *review.findings])
 
-    def approve(self, outcome, selected):
-        """Write the proof, the signature and the state, then move the card where `build` reads it."""
+    def sign(self, outcome, selected):
+        """The signed card with its proof, or an error; nothing is written."""
         unsigned = self.card_path.read_bytes()
         check = outcome.check_result
         others = [*script_findings(self.bundle), selection_finding(selected, self.run.field),
                   signing_finding(check)]
         approval = approval_document(unsigned, outcome.attempts[-1].model, check, self.dossier.lookup(), others)
-        signed = sign_card(unsigned, check.model, check.date)
-        require_approval(signed, approval)
-        write_json(self.card_path.with_suffix(".approval.json"), approval)
-        atomic_write(self.card_path, signed.decode("utf-8"))
+        signed = SignedCard(sign_card(unsigned, check.model, check.date), approval)
+        require_approval(signed.data, signed.approval)
+        return signed
+
+    def approve(self, outcome, signed):
+        """Write the proof, the signature and the state, then move the card where `build` reads it."""
+        write_json(self.card_path.with_suffix(".approval.json"), signed.approval)
+        atomic_write(self.card_path, signed.data.decode("utf-8"))
         self.notes.set_state("approved")
         self.run.shelf.gather(self.card_id, Shelf.ACTIVE)
         active = self.run.shelf.path(self.card_id, Shelf.ACTIVE, ".ron")
@@ -368,8 +397,8 @@ def secret_free(result, sensitive):
 
 @dataclass(frozen=True)
 class Tally:
-    approved: int
-    short: dict[str, int]
+    approved: int  # signed cards only: a passing card that waits in `pending/` is not approved
+    short: dict[str, int]  # by tag, the places no passing card can fill yet
     outcomes: tuple[CurateOutcome, ...]  # the passing cards this run selected from
 
     def __str__(self):
@@ -377,7 +406,7 @@ class Tally:
 
 
 class FieldRun:
-    """One curation run: judge every unfinished card, then sign the combination that is chosen."""
+    """One curation run: judge every unfinished card, then sign the combination that fills every place."""
 
     def __init__(self, args, config, open_services, today):
         self.root, self.field = args.root, args.field
@@ -405,18 +434,24 @@ class FieldRun:
         pool = [passed for passed in settled if passed is not None]
         profiles = [read_profile(read_text(desk.card_path)) for desk, _ in pool]
         selection = choose(profiles, self.field, self.tags, self.keep_per_tag, existing)
-        signed = [*existing, *selection.chosen]
-        outcomes = tuple(self.close(desk, outcome, selection, signed) for desk, outcome in pool)
-        return Tally(sum(count_for_tag(signed, self.field, tag) for tag in self.tags), selection.short,
+        if not selection.complete:
+            return self.tally(existing, selection, tuple(outcome for _, outcome in pool))
+        approved = [*existing, *selection.chosen]
+        return self.tally(approved, selection, self.close(pool, selection, approved))
+
+    def tally(self, approved, selection, outcomes):
+        return Tally(sum(count_for_tag(approved, self.field, tag) for tag in self.tags), selection.short,
                      outcomes)
 
-    def close(self, desk, outcome, selection, signed):
-        """Sign a chosen card; keep the others pending until every place is taken, then archive them."""
-        if desk.card_id in {card.card_id for card in selection.chosen}:
-            return desk.approve(outcome, signed)
-        if any(selection.short.values()):
-            return outcome
-        return self.archive_surplus(outcome)
+    def close(self, pool, selection, approved):
+        """Sign the chosen cards and archive the rest.
+
+        Every proof is made before the first is written, so one bad card leaves them all unsigned.
+        """
+        chosen = {card.card_id for card in selection.chosen}
+        signed = {desk.card_id: desk.sign(outcome, approved) for desk, outcome in pool if desk.card_id in chosen}
+        return tuple(desk.approve(outcome, signed[desk.card_id]) if desk.card_id in chosen
+                     else self.archive_surplus(outcome) for desk, outcome in pool)
 
     def approved_profiles(self):
         """The signed cards of every field; one that no longer matches its proof stops the run."""
@@ -597,11 +632,14 @@ def curate_main(argv, config=None, open_services=None, today=lookup_date):
     except (CurationError, CheckFailed, OSError, ValueError, KeyError, csv.Error) as error:
         print(f"curate: {error}", file=sys.stderr)
         return 2
+    print(tally)
+    if not any(tally.short.values()):
+        return 0
     for tag, missing in tally.short.items():
         if missing:
             print(f"{tag}: {missing} short", file=sys.stderr)
-    print(tally)
-    return int(any(tally.short.values()))
+    print(f"{len(tally.outcomes)} passing cards stay pending and unsigned", file=sys.stderr)
+    return 1
 
 
 if __name__ == "__main__":

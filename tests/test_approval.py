@@ -38,7 +38,7 @@ class ApprovalContract(unittest.TestCase):
     def setUp(self):
         workshop = Workshop(self)
         workshop.add(1, "weather")
-        workshop.run()
+        workshop.run("--tags", "weather", "--keep-per-tag", "1")  # a full selection of one card
         self.card, self.sidecar = workshop.path(1, ".ron"), workshop.path(1, ".approval.json")
         self.approval = json.loads(self.sidecar.read_text(encoding="utf-8"))
 

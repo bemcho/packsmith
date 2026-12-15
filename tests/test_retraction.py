@@ -10,7 +10,7 @@ from urllib.error import URLError
 import retraction
 from retraction import (
     DISAGREEMENT, FETCH_FAILED, INCOMPLETE, INVALID_ARXIV_RECORD, INVALID_DOI, MALFORMED,
-    NO_RECORD, OTHER_WORK, UNSAFE, WITHHELD, is_date, normalize_doi, updates_url, works_url,
+    NO_RECORD, NOT_HELD, OTHER_WORK, UNSAFE, WITHHELD, is_date, normalize_doi, updates_url, works_url,
 )
 from sources import NotFound, TransportFailed
 
@@ -249,6 +249,29 @@ class Retraction(unittest.TestCase):
 
                 result = retraction.retraction(dict(CANDIDATES["arxiv_with_doi"]), fetch, TODAY)
                 self.assertEqual((result.clean, result.date, result.error), (False, None, FETCH_FAILED))
+
+    def test_only_a_lookup_without_notice_or_usable_answer_is_unanswered(self):
+        no_answer = {"fetch_failed", "forward_failed", "both_failed", "not_json", "status_failed",
+                     "wrong_work", "incomplete", "unrelated_item", "bad_notice_type"}
+        for case in FIXTURE["cases"]:
+            with self.subTest(case):
+                self.assertEqual(look_up("arxiv_with_doi", case)[0].unanswered, case in no_answer)
+        for name in ("arxiv_flag_unreadable", "arxiv_bad_doi", "primer_no_record", "arxiv_no_doi"):
+            with self.subTest(name):
+                self.assertFalse(look_up(name)[0].unanswered)
+        self.assertFalse(look_up("arxiv_withdrawn_with_doi", "both_failed")[0].unanswered)
+        seen = {"forward": ["retraction"], "reverse": {"fault": "transport"}}
+        result, _ = look_up("arxiv_with_doi", seen)
+        self.assertEqual((result.unanswered, result.notices), (False, (notice("retraction"),)))
+
+    def test_a_doi_crossref_does_not_hold_is_an_answer(self):
+        def fetch(url):
+            if url == works_url(DOI):
+                raise NotFound("HTTP 404")
+            return FakeCrossref("clean")(url)
+
+        result = retraction.retraction(dict(CANDIDATES["arxiv_with_doi"]), fetch, TODAY)
+        self.assertEqual((result.clean, result.error, result.unanswered), (False, NOT_HELD, False))
 
     def test_secret_shaped_notices_are_withheld(self):
         with patch.dict(os.environ, {"ANTHROPIC_API_KEY": SENTINEL}):

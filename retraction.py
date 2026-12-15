@@ -14,7 +14,7 @@ from urllib.parse import quote, urlencode
 
 from draft import contains_secret, secrets
 from harvest import iso_date
-from sources import ARXIV_ID, SourceUnavailable
+from sources import ARXIV_ID, NotFound, SourceUnavailable
 
 
 CROSSREF_WORKS = "https://api.crossref.org/works"
@@ -29,12 +29,15 @@ NOTICE_TYPE = re.compile(r"[a-z][a-z_]{0,39}")
 NO_RECORD = "no source or venue record to look up"
 INVALID_DOI = "the DOI is not usable"
 INVALID_ARXIV_RECORD = "the arXiv id or withdrawn flag is not usable"
+NOT_HELD = "Crossref does not hold this DOI"
 FETCH_FAILED = "Crossref lookup failed"
 MALFORMED = "Crossref reply is malformed"
 OTHER_WORK = "Crossref reply names another work"
 INCOMPLETE = "Crossref notice list is incomplete"
 DISAGREEMENT = "Crossref lookups disagree"
 UNSAFE = "lookup result is not safe to keep"
+# Crossref is at fault, not the source: such a look-up says nothing about the card.
+NO_ANSWER = frozenset({FETCH_FAILED, MALFORMED, OTHER_WORK, INCOMPLETE})
 
 
 class LookupFailed(Exception):
@@ -55,6 +58,11 @@ class RetractionResult:
     notices: tuple[str, ...]
     evidence: tuple[str, ...]
     error: str | None
+
+    @property
+    def unanswered(self):
+        """True when Crossref gave no usable answer; a notice that was seen is an answer."""
+        return not self.notices and self.error in NO_ANSWER
 
     def to_dict(self):
         return {"clean": self.clean, "date": self.date, "notices": list(self.notices),
@@ -129,9 +137,19 @@ def entries(value):
     return value
 
 
+def fetch_work(doi, fetch):
+    """The DOI's own record; only here does "not found" say something about the DOI."""
+    try:
+        return fetch_message(fetch, works_url(doi))
+    except LookupFailed as failed:
+        if isinstance(failed.__cause__, NotFound):
+            raise LookupFailed(NOT_HELD) from failed
+        raise
+
+
 def forward_notices(doi, fetch):
     """Notices the work itself lists in `updated-by`."""
-    message = fetch_message(fetch, works_url(doi))
+    message = fetch_work(doi, fetch)
     if normalize_doi(message.get("DOI")) != doi:
         raise LookupFailed(OTHER_WORK)
     return frozenset(notice(entry.get("type"), entry.get("DOI"))
@@ -167,12 +185,15 @@ def attempted(look_up, doi, fetch):
 
 
 def crossref_lookup(doi, fetch):
-    """Both Crossref views, always both attempted; they must agree on the notices."""
+    """Both Crossref views, always both attempted; they must agree on the notices.
+
+    The reverse view's error comes first, so `NOT_HELD` is reported only while Crossref answers.
+    """
     forward, forward_error = attempted(forward_notices, doi, fetch)
     reverse, reverse_error = attempted(reverse_notices, doi, fetch)
     seen = (forward or frozenset()) | (reverse or frozenset())
     if forward is None or reverse is None:
-        return Lookup(notices=seen, error=forward_error or reverse_error)
+        return Lookup(notices=seen, error=reverse_error or forward_error)
     if forward != reverse:
         return Lookup(notices=seen, error=DISAGREEMENT)
     return Lookup(evidence=(f"crossref:works/{doi}", f"crossref:works?filter=updates:{doi}"),

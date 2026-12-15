@@ -61,6 +61,8 @@ class Choose(unittest.TestCase):
                          (["c5"], {"weather": 0, "climate": 1, "giant-planets": 2}))
 
     def test_a_shortfall_is_reported_by_tag(self):
+        self.assertTrue(choose(self.six(), "PLA", TAGS, 2, []).complete)
+        self.assertFalse(choose(self.six()[:5], "PLA", TAGS, 2, []).complete)
         chosen, short = self.choose(self.six()[:5])
         self.assertEqual((chosen, short), (["c1", "c2", "c3", "c4", "c5"],
                                            {"weather": 0, "climate": 0, "giant-planets": 1}))

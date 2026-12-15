@@ -90,6 +90,10 @@ class Selection:
     chosen: tuple[CardProfile, ...]
     short: dict[str, int]  # cards still missing, by tag
 
+    @property
+    def complete(self):
+        return not any(self.short.values())
+
 
 def read_profile(text):
     areas, effects = AREA_LINE.findall(text), EFFECTS_LINE.findall(text)
