@@ -144,6 +144,18 @@ class FakeCodex:
         return subprocess.CompletedProcess(argv, self.exit_code, "", "")
 
 
+class FailingCodex(FakeCodex):
+    """Answers the first calls; every later one exits 1."""
+
+    def __init__(self, reply, answered):
+        super().__init__(reply)
+        self.answered = answered
+
+    def __call__(self, argv, **kwargs):
+        self.exit_code = int(len(self.calls) >= self.answered)
+        return super().__call__(argv, **kwargs)
+
+
 class PrescreenedCodex(CodexModel):
     """Puts only the selection to Codex."""
 
@@ -471,14 +483,23 @@ class CodexModelTests(unittest.TestCase):
                 self.assertEqual(model.screen(fixture_record("by-a")), expected)
 
     def test_a_screen_without_an_answer_says_why(self):
+        for text, reason in (("", "empty result"), ("sk-" + "A1b2" * 6, "unsafe response")):
+            with self.subTest(reason=reason):
+                model = CodexModel(config(), run=FakeCodex(constant(text)))
+                self.assertEqual(model.screen(fixture_record("by-a")),
+                                 Screening(UNCERTAIN, f"no answer ({reason})"))
+
+    def test_a_failed_service_is_no_screening_result(self):
         def timeout(argv, **kwargs):
             raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
 
-        for run, reason in ((FakeCodex(constant("x"), exit_code=1), "exit 1"),
-                            (FakeCodex(constant("")), "empty result"), (timeout, "timeout")):
-            with self.subTest(reason=reason):
-                screening = CodexModel(config(), run=run).screen(fixture_record("by-a"))
-                self.assertEqual(screening, Screening(UNCERTAIN, f"no answer ({reason})"))
+        def missing_tool(argv, **kwargs):
+            raise FileNotFoundError(argv[0])
+
+        for run, reason in ((FakeCodex(constant(ELIGIBLE_REPLY), exit_code=1), "exit 1"),
+                            (timeout, "timeout"), (missing_tool, "Codex or staging unavailable")):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ModelUnavailable, re.escape(reason)):
+                CodexModel(config(), run=run).screen(fixture_record("by-a"))
 
     def test_an_answer_without_a_runtime_model_is_not_used(self):
         with patch("shortlist.send", return_value=DraftResult(response=ELIGIBLE_REPLY, model=None)):
@@ -649,10 +670,33 @@ class CliTests(unittest.TestCase):
         self.assertIn("Shortfall: 0 of 4 selected; no further ranked records.", self.notes.read_text())
 
     def test_screening_that_gets_no_answer_shortlists_nothing_and_says_why(self):
-        status, out, _ = self.run_cli(codex=FakeCodex(first_suitable, exit_code=1))
+        status, out, _ = self.run_cli(codex=FakeCodex(constant("")))
         self.assertEqual((status, out), (0, "shortlisted 0: weather 0, climate 0, giant-planets 0\n"))
         self.assertEqual(self.shortlisted(), {})
-        self.assertIn("- by-a: uncertain: no answer (exit 1)", self.notes.read_text())
+        self.assertIn("- by-a: uncertain: no answer (empty result)", self.notes.read_text())
+
+    def files(self):
+        return {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+
+    def assert_stopped_by_the_service(self, codex, **options):
+        before = self.files()
+        status, out, err = self.run_cli(codex=codex, **options)
+        self.assertEqual((status, out, err), (2, "", "shortlist: no answer (exit 1)\n"))
+        self.assertEqual(self.files(), before)
+
+    def test_a_service_that_fails_the_first_screen_stops_the_round(self):
+        codex = FailingCodex(first_suitable, answered=0)
+        self.assert_stopped_by_the_service(codex)
+        self.assertEqual(len(codex.calls), 1)
+
+    def test_an_outage_after_the_first_tag_is_filled_stops_the_round(self):
+        self.run_cli(tags="giant-planets", per_tag="1")  # an earlier round, whose notes must survive
+        weather_calls = len(RANKED_WEATHER) + 1
+        codex = FailingCodex(first_suitable, answered=weather_calls)
+        self.assert_stopped_by_the_service(codex, tags="weather,climate", per_tag="1")
+        prompts = [call.stdin for call in codex.calls]
+        self.assertIn("pick up to 1 suitable records", prompts[weather_calls - 1])
+        self.assertEqual(prompts[weather_calls:], [screening_prompt(fixture_record("clim-many"))])
 
     def test_an_invalid_selection_writes_nothing(self):
         before = self.candidates.read_bytes()

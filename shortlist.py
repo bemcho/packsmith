@@ -68,6 +68,10 @@ class ModelUnavailable(ShortlistError):
     """The selecting model gave no usable answer."""
 
 
+class ServiceFailed(ModelUnavailable):
+    """The service behind the selecting model failed, so no further call can be expected to work."""
+
+
 class AttemptRecordError(ShortlistError):
     """An attempt record cannot be read."""
 
@@ -387,6 +391,8 @@ class CodexModel:
 
     def ask(self, prompt):
         result = send(self.config, prompt, run=self.run)
+        if result.service_failed:
+            raise ServiceFailed(f"no answer ({result.error})")
         if result.error is not None or result.response is None or not result.model:
             raise ModelUnavailable(f"no answer ({result.error or 'no runtime model'})")
         return result.response
@@ -394,6 +400,8 @@ class CodexModel:
     def screen(self, record):
         try:
             return parse_screening(self.ask(screening_prompt(record)))
+        except ServiceFailed:
+            raise
         except ModelUnavailable as error:
             return Screening(UNCERTAIN, str(error))
 
