@@ -1,6 +1,7 @@
 """Harvest arXiv metadata via OAI-PMH into the workshop candidate TSV."""
 
 import argparse
+from contextlib import contextmanager
 import csv
 import os
 from datetime import date, datetime, timedelta, timezone
@@ -26,6 +27,8 @@ COLUMNS = (
     "licensed_version", "withdrawn", "fields", "tags", "keywords", "abstract",
     "shortlist", "guessed_tier",
 )
+# arXiv's names, which its OAI format and its metadata file share.
+TEXT_KEYS = ("id", "title", "abstract", "categories", "comments", "journal-ref", "doi", "license")
 MIN_DELAY = 3  # V3 L1652: minimum seconds between requests.
 READ_TIMEOUT_S = 300  # arXiv builds the first page of a years-long range for more than 30 s.
 RETRIES = 2  # M15 Task 8: two retries for ordinary transport errors.
@@ -67,24 +70,35 @@ def positive_int(value):
     raise argparse.ArgumentTypeError("expected a positive whole number")
 
 
-def parse_args(argv, config=None):
-    parser = argparse.ArgumentParser(description=__doc__)
+def table_parser(description):
+    """The options of every script that writes the candidate table."""
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--config", type=Path, default=Path("config.toml"))
     parser.add_argument("--until", type=iso_date, required=True)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--window-months", type=positive_int, default=WINDOW_MONTHS,
-                        help="calendar months of datestamps per request (default: %(default)s)")
-    for key in ("sets", "categories", "tags"):
+    return parser
+
+
+def parse_with_config(parser, list_options, argv, config):
+    """The arguments, with each list option defaulting to the [harvest] table, kept as `harvest`."""
+    for key in list_options:
         parser.add_argument(f"--{key}", type=csv_list)
     args = parser.parse_args(argv)
     if config is None:
         with args.config.open("rb") as stream:
             config = tomllib.load(stream)["harvest"]
-    for key in ("sets", "categories", "tags"):
+    for key in list_options:
         if getattr(args, key) is None:
             setattr(args, key, list(config[key]))
     args.harvest = config
     return args
+
+
+def parse_args(argv, config=None):
+    parser = table_parser(__doc__)
+    parser.add_argument("--window-months", type=positive_int, default=WINDOW_MONTHS,
+                        help="calendar months of datestamps per request (default: %(default)s)")
+    return parse_with_config(parser, ("sets", "categories", "tags"), argv, config)
 
 
 def matches(text, keyword):
@@ -124,29 +138,38 @@ def parse_page(xml_bytes):
 
 
 def parse_record(metadata, datestamp):
-    def value(key):
-        return " ".join(metadata.findtext(f"ar:{key}", "", NS).split())
+    texts = {key: metadata.findtext(f"ar:{key}", "", NS) for key in TEXT_KEYS}
+    authors = [[author.findtext(f"ar:{part}", "", NS) for part in ("forenames", "keyname", "suffix")]
+               for author in metadata.findall("ar:authors/ar:author", NS)]
+    return to_record(texts, authors, metadata.findtext("ar:created", "", NS), datestamp)
 
-    categories = value("categories").split()
-    source_id = re.sub(r"v[0-9]+$", "", value("id"))
-    created = value("created")
+
+def one_line(text):
+    return " ".join(text.split())
+
+
+def to_record(texts, authors, created, datestamp):
+    """The workshop's record of a paper, from the text of each of `TEXT_KEYS` ("" if it has none).
+
+    An author is the parts of one name, in the order in which they are printed.
+    """
+    texts = {key: one_line(texts[key]) for key in TEXT_KEYS}
+    categories = texts["categories"].split()
+    source_id = re.sub(r"v[0-9]+$", "", texts["id"])
+    created = one_line(created)
     try:
         iso_date(created)
     except argparse.ArgumentTypeError as exc:
         raise ValueError(f"invalid arXiv created date for {source_id}") from exc
     if not source_id or not categories:
         raise ValueError("arXiv record missing id or categories")
-    authors = []
-    for author in metadata.findall("ar:authors/ar:author", NS):
-        name = " ".join(author.findtext(f"ar:{part}", "", NS)
-                        for part in ("forenames", "keyname", "suffix"))
-        authors.append(" ".join(name.split()))
     return {
         "source_id": source_id, "created": created, "datestamp": datestamp,
-        "title": value("title"), "abstract": value("abstract"), "authors": authors,
-        "primary": categories[0], "categories": categories, "journal_ref": value("journal-ref"),
-        "doi": value("doi"), "licence": value("license"),
-        "withdrawn": "yes" if WITHDRAWN.search(value("comments")) else "no",
+        "title": texts["title"], "abstract": texts["abstract"],
+        "authors": [one_line(" ".join(parts)) for parts in authors],
+        "primary": categories[0], "categories": categories, "journal_ref": texts["journal-ref"],
+        "doi": texts["doi"], "licence": texts["license"],
+        "withdrawn": "yes" if WITHDRAWN.search(texts["comments"]) else "no",
     }
 
 
@@ -346,10 +369,26 @@ def write_new_rows(records, rows, writer, make_row):
             writer.writerow(rows[source_id])
 
 
-def require_usable_request(config, args):
+@contextmanager
+def new_table(path):
+    """A writer for a new TSV, which appears at `path` only if the block ends without an error."""
+    tmp = path.with_name(path.name + ".tmp")
+    with tmp.open("x", encoding="utf-8", newline="") as stream:
+        writer = tsv_writer(stream)
+        writer.writeheader()
+        yield writer
+    # Publish atomically without replacing a destination created during the run.
+    os.link(tmp, path)
+    tmp.unlink()
+
+
+def require_contact(config):
     if not config.get("contact", "").strip():
         raise ValueError("config.toml harvest contact must be a team address")
-    if args.until < config["from"]:
+
+
+def require_usable_range_and_output(start, args):
+    if args.until < start:
         raise ValueError("--until precedes the configured harvest start")
     if args.out.exists():
         raise FileExistsError(f"output already exists: {args.out}")
@@ -362,26 +401,29 @@ def row_maker(tags):
 
 
 def collect(config, args, fetch, sleep):
-    require_usable_request(config, args)
+    require_contact(config)
+    require_usable_range_and_output(config["from"], args)
     make_row = row_maker(args.tags)
     windows = date_windows(config["from"], args.until, args.window_months)
     get_page = paced_pages(config, fetch, sleep)
-    tmp = args.out.with_name(args.out.name + ".tmp")
     rows = {}
     seen = 0
-    with tmp.open("x", encoding="utf-8", newline="") as stream:
-        writer = tsv_writer(stream)
-        writer.writeheader()
+    with new_table(args.out) as writer:
         for set_name in args.sets:
             for records in set_pages(config, set_name, windows, get_page):
                 seen += len(records)
                 wanted = [record for record in records if keep(record, args.categories)
                           and created_in_range(record, config["from"], args.until)]
                 write_new_rows(wanted, rows, writer, make_row)
-    # Publish atomically without replacing a destination created during the run.
-    os.link(tmp, args.out)
-    tmp.unlink()
     return list(rows.values()), seen
+
+
+def closing_line(rows, seen, args):
+    tags = ", ".join(f"{tag} {sum(tag in row['tags'].split(', ') for row in rows)}"
+                     for tag in args.tags)
+    withdrawn = sum(row["withdrawn"] == "yes" for row in rows)
+    return (f"{seen} records seen, {len(rows)} kept ({tags}), "
+            f"{withdrawn} marked withdrawn -> {args.out}")
 
 
 def harvest(config, args, fetch, sleep):
@@ -407,11 +449,7 @@ def main(argv=None, config=None):
     except (OSError, ValueError) as exc:
         print(f"harvest: {exc}", file=sys.stderr)
         return 2
-    tags = ", ".join(f"{tag} {sum(tag in row['tags'].split(', ') for row in rows)}"
-                     for tag in args.tags)
-    withdrawn = sum(row["withdrawn"] == "yes" for row in rows)
-    print(f"harvest: {seen} records seen, {len(rows)} kept ({tags}), "
-          f"{withdrawn} marked withdrawn -> {args.out}")
+    print(f"harvest: {closing_line(rows, seen, args)}")
     return 0
 
 
