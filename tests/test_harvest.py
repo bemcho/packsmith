@@ -236,7 +236,7 @@ class Harvest(unittest.TestCase):
                                              ["physics:astro-ph:EP", "physics:physics:ao-ph"])
         self.assertEqual(len(rows), 4)
 
-    def test_the_request_names_the_client_and_the_contact(self):
+    def test_the_request_names_client_and_contact_and_allows_a_slow_first_page(self):
         config = test_config(["physics:astro-ph:EP"])
         no_records = (b'<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">'
                       b'<error code="noRecordsMatch"/></OAI-PMH>')
@@ -249,6 +249,7 @@ class Harvest(unittest.TestCase):
         request = network.call_args.args[0]
         self.assertEqual(request.get_header("User-agent"),
                          "packsmith-harvest/0.1 (workshop@example.test)")
+        self.assertGreater(network.call_args.kwargs["timeout"], 30)  # 30 s timed out live, 2026-12-17
 
     def test_private_profile_supplies_contact_and_defaults(self):
         with tempfile.TemporaryDirectory() as root:

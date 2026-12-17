@@ -25,6 +25,7 @@ COLUMNS = (
     "shortlist", "guessed_tier",
 )
 MIN_DELAY = 3  # V3 L1652: minimum seconds between requests.
+READ_TIMEOUT_S = 300  # arXiv builds the first page of a years-long range for more than 30 s.
 RETRIES = 2  # M15 Task 8: two retries for ordinary transport errors.
 MAX_RETRY_AFTER_S = 600  # A longer Retry-After is waited out at this length, not obeyed.
 MAX_BUSY_RETRIES = 5  # Consecutive 429/503 answers with Retry-After before the run stops.
@@ -305,7 +306,7 @@ def main(argv=None, config=None):
 
     def fetch(url):
         request = Request(url, headers={"User-Agent": f"{config['client']} ({config['contact']})"})
-        with urlopen(request, timeout=30) as response:
+        with urlopen(request, timeout=READ_TIMEOUT_S) as response:
             return response.read()
 
     try:
