@@ -283,9 +283,11 @@ class Harvest(unittest.TestCase):
     def test_busy_answers_that_name_no_wait_count_as_busy(self):
         for status in (429, 503):
             with self.subTest(status=status):
-                calls, sleeps, _, _ = run_until_stopped([busy_answer(status, {})] * 50)
+                calls, sleeps, message, _ = run_until_stopped([busy_answer(status, {})] * 50)
                 self.assertEqual(len(calls), MAX_BUSY_RETRIES + 1)
                 self.assertEqual(sleeps, [MAX_RETRY_AFTER_S] * MAX_BUSY_RETRIES)
+                self.assertRegex(message, "physics:astro-ph:EP.*initial.*oaipmh.arxiv.org is still busy "
+                                          f".HTTP {status}.*run again later")
 
     def test_a_retry_after_longer_than_the_limit_stops_the_run_and_is_named(self):
         tomorrow = http_date(timedelta(days=1))

@@ -10,6 +10,7 @@ import subprocess
 import tomllib
 import unittest
 from unittest.mock import patch
+from urllib.error import HTTPError
 
 from approval import approval_matches
 from budget import Budget
@@ -21,7 +22,7 @@ from curate import FieldRun, curate_main, parse_args
 from curation_files import write_json
 from curation_run import only_run
 from draft import INTERRUPTED, DraftAttempt, DraftResult
-from harvest import write_tsv
+from harvest import ServerBusy, write_tsv
 import measures
 from one_rewrite import DraftUnavailable, LookupUnavailable, MechanicalCheckUnavailable, curate
 from retraction import (
@@ -192,6 +193,24 @@ class OneRewrite(CurateCase):
                    lambda candidate: retraction(candidate, client.get, LOOKED_UP), fakes.record)
         self.assertEqual(len(requests), 2 * (1 + RETRIES))  # both Crossref views
         self.assertEqual(fakes.log_rows, [])
+
+    def test_a_crossref_that_stays_busy_stops_the_card_before_the_second_view(self):
+        for status in (429, 503):
+            with self.subTest(status=status):
+                requests = []
+
+                def busy(url):
+                    requests.append(url)
+                    raise HTTPError(url, status, "busy", {}, io.BytesIO())
+
+                client = SourceClient(busy, lambda seconds: None, 0)
+                fakes = Fakes(self.card_path)
+                with self.assertRaisesRegex(ServerBusy, "api.crossref.org is still busy"):
+                    curate(base_candidate(), attempt_fixture("drafted", self.card_path), fakes.draft,
+                           fakes.mechanical_check, fakes.check_model,
+                           lambda candidate: retraction(candidate, client.get, LOOKED_UP), fakes.record)
+                self.assertEqual(len(requests), 1 + RETRIES)
+                self.assertEqual((fakes.draft_calls, fakes.check_calls, fakes.log_rows), (0, 0, []))
 
     def test_mechanical_failure_spends_no_check_and_goes_to_the_rewrite(self):
         finding = "FAIL 30 arxiv:2401.00001 game.name: five words"

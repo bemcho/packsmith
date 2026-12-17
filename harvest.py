@@ -40,8 +40,8 @@ WITHDRAWN = re.compile(
 )
 
 
-class RetryAfterTooLong(ValueError):
-    """A busy server allows the next request only after a longer wait than a run makes."""
+class ServerBusy(ValueError):
+    """A server is busy for longer than a run waits, so the run ends and asks it nothing more."""
 
 
 def csv_list(value):
@@ -213,7 +213,7 @@ def busy_wait(exc, delay):
     """Seconds to wait after a busy answer (429 or 503), or None for any other error.
 
     The configured delay is the minimum. A server that names no time still to come gets the
-    longest wait, and one that asks for more than that raises `RetryAfterTooLong`.
+    longest wait, and one that asks for more than that raises `ServerBusy`.
     """
     if not (isinstance(exc, HTTPError) and exc.code in (429, 503)):
         return None
@@ -222,11 +222,17 @@ def busy_wait(exc, delay):
     if asked is None or asked <= 0:
         return max(delay, MAX_RETRY_AFTER_S)
     if asked > MAX_RETRY_AFTER_S:
-        raise RetryAfterTooLong(
+        raise ServerBusy(
             f"{urlsplit(exc.url).hostname} answered HTTP {exc.code} with Retry-After: {header} "
             f"({ceil(asked)} s from now), longer than the {MAX_RETRY_AFTER_S} s a run waits; "
             "run again after that time")
     return max(delay, asked)
+
+
+def still_busy(exc):
+    """The error that ends a run whose last try of a request got this busy answer."""
+    return ServerBusy(f"{urlsplit(exc.url).hostname} is still busy (HTTP {exc.code}) after the last retry; "
+                      "wait, then run again later")
 
 
 def fetch_page(url, fetch, sleep, delay):
@@ -240,7 +246,7 @@ def fetch_page(url, fetch, sleep, delay):
             wait = busy_wait(exc, delay)
             if wait is not None:
                 if busy >= MAX_BUSY_RETRIES:
-                    raise
+                    raise still_busy(exc) from exc
                 busy += 1
             else:
                 # Any other error is retried after the normal delay, at most RETRIES times.

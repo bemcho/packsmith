@@ -12,14 +12,14 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request
 
 from attempts import attempt_file
-from harvest import COLUMNS, MAX_RETRY_AFTER_S, RetryAfterTooLong, write_tsv
-from retraction import retraction
+from harvest import COLUMNS, MAX_RETRY_AFTER_S, RETRIES, ServerBusy, write_tsv
+from retraction import item_retraction, retraction
 from sources import (
-    BundleError, FullTextUnavailable, NoRedirect, SourceClient, SourceUnavailable, fetch_sources,
+    BundleError, FullTextUnavailable, NoRedirect, SourceClient, TransportFailed, fetch_sources,
     html_article_text, input_mode, load_bundle, read_candidate_rows, resolve_licensed_version,
     save_bundle, source_bundle, source_config, sources_main, tarball_text, urlopen_fetch,
 )
-from wikidata import WikidataUnavailable, search as wikidata_search
+from wikidata import search as wikidata_search
 from workshop_services import RUN_STOPPED
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,6 +42,12 @@ CANDIDATE = {"id": "arxiv:" + SOURCE, "source_id": SOURCE, "title": "Synthetic t
              "abstract": "The metadata abstract.", "datestamp": "2024-02-01"}
 LOOKUP_DATE = "2026-12-20"
 LONG_WAIT = {"Retry-After": "7200"}
+CURATION_LOOK_UPS = {
+    "Crossref": lambda fetch: retraction({"doi": "10.1234/planet.1"}, fetch, LOOKUP_DATE),
+    "Wikidata search": lambda fetch: wikidata_search("trade winds", fetch),
+    "Primer item, then Crossref": lambda fetch: item_retraction(
+        {"source_id": "Q1", "doi": "10.1234/planet.1"}, fetch, LOOKUP_DATE),
+}
 HTML_URL = "https://arxiv.org/html/{}"
 TEX_URL = "https://arxiv.org/e-print/{}"
 OAI_ERROR_REPLY = (b'<OAI-PMH xmlns="http://www.openarchives.org/OAI/2.0/">'
@@ -135,6 +141,11 @@ def licensed_candidate(version="", datestamp="2024-02-01", **extra):
 
 def busy_answer(status, headers):
     return HTTPError("https://busy.example.test/", status, "busy", headers, io.BytesIO())
+
+
+def stays_busy(status):
+    """The answers after which a request is given up; `FakeTransport` refuses any further one."""
+    return [busy_answer(status, {}) for _ in range(1 + RETRIES)]
 
 
 def restricted_licence_candidates():
@@ -329,26 +340,55 @@ class FetchSources(unittest.TestCase):
             for answered in (0, 1, 2):  # the version look-ups and the HTML route
                 with self.subTest(status=status, answered=answered):
                     transport = FakeTransport(version_replies()[:answered] + [busy_answer(status, LONG_WAIT)])
-                    with self.assertRaisesRegex(RetryAfterTooLong, "Retry-After: 7200"):
+                    with self.assertRaisesRegex(ServerBusy, "Retry-After: 7200"):
                         fetch_in_temp(c, transport)
                     self.assertEqual(len(transport.urls), answered + 1)
                     self.assertTrue(all(t == 3 for t in transport.delays))
 
     def test_the_curation_look_ups_stop_at_a_retry_after_longer_than_the_limit(self):
         """`curate.py` and `primers.py` stop on these errors and judge nothing."""
-        look_ups = (
-            (RetryAfterTooLong, lambda fetch: retraction({"doi": "10.1234/planet.1"}, fetch, LOOKUP_DATE)),
-            (WikidataUnavailable, lambda fetch: wikidata_search("trade winds", fetch)),
-        )
         for status in (429, 503):
-            for expected, look_up in look_ups:
-                with self.subTest(status=status, expected=expected.__name__):
+            for name, look_up in CURATION_LOOK_UPS.items():
+                with self.subTest(status=status, look_up=name):
                     transport = FakeTransport([busy_answer(status, LONG_WAIT)])
-                    client = SourceClient(transport.fetch, transport.sleep, 3)
-                    with self.assertRaises((*RUN_STOPPED, SourceUnavailable)) as stopped:
-                        look_up(client.get)
-                    self.assertIs(type(stopped.exception), expected)
+                    self.assert_run_stops(look_up, transport, "Retry-After: 7200")
                     self.assertEqual((len(transport.urls), transport.delays), (1, []))
+
+    def test_the_curation_look_ups_stop_at_a_server_that_stays_busy(self):
+        for status in (429, 503):
+            for name, look_up in CURATION_LOOK_UPS.items():
+                with self.subTest(status=status, look_up=name):
+                    transport = FakeTransport(stays_busy(status))
+                    self.assert_run_stops(look_up, transport, "busy.example.test is still busy")
+                    self.assertEqual(len(transport.urls), 1 + RETRIES)
+                    self.assertEqual(transport.delays, [MAX_RETRY_AFTER_S] * RETRIES)
+
+    def assert_run_stops(self, look_up, transport, reason):
+        client = SourceClient(transport.fetch, transport.sleep, 3)
+        with self.assertRaisesRegex(ServerBusy, reason) as stopped:
+            look_up(client.get)
+        self.assertIsInstance(stopped.exception, RUN_STOPPED)
+
+    def test_a_server_that_stays_busy_stops_instead_of_trying_the_next_route(self):
+        c = licensed_candidate()
+        for status in (429, 503):
+            for answered in (0, 1, 2):  # the version look-ups and the HTML route
+                with self.subTest(status=status, answered=answered):
+                    transport = FakeTransport(version_replies()[:answered] + stays_busy(status))
+                    with self.assertRaisesRegex(ServerBusy, f"still busy .HTTP {status}.*run again later"):
+                        fetch_in_temp(c, transport)
+                    self.assertEqual(len(transport.urls), answered + 1 + RETRIES)
+                    self.assertEqual(transport.delays, [3] * answered + [MAX_RETRY_AFTER_S] * RETRIES)
+
+    def test_the_last_answer_to_a_request_decides_whether_the_run_stops(self):
+        down = URLError("down")
+        for replies, expected in (([down, down, busy_answer(429, {})], ServerBusy),
+                                  ([*stays_busy(429)[:RETRIES], down], TransportFailed)):
+            with self.subTest(expected=expected.__name__):
+                transport = FakeTransport(replies)
+                with self.assertRaises(expected):
+                    SourceClient(transport.fetch, transport.sleep, 3).get("https://busy.example.test/")
+                self.assertEqual(transport.replies, [])
 
     def test_html_then_tex_then_abstract(self):
         c = licensed_candidate()
@@ -534,6 +574,21 @@ class SourcesCli(unittest.TestCase):
                 self.assertEqual([row["licensed_version"] for row in read_candidate_rows(table)],
                                  [VERSION, "", ""])
                 self.assertTrue((Path(root) / "papers" / f"{VERSION}.txt").exists())
+
+    def test_a_server_that_stays_busy_stops_the_run_and_keeps_every_resolved_version(self):
+        earlier = "2401.00002v7"
+        rows = [tsv_row(SOURCE), tsv_row("2401.00002", licensed_version=earlier), tsv_row("2401.00003")]
+        for status in (429, 503):
+            with self.subTest(status=status), TemporaryDirectory() as root:
+                table = Path(root) / "pla.tsv"
+                write_tsv(rows, table)
+                transport = FakeTransport(version_replies() + [fixture_bytes("article.html"), *stays_busy(status)])
+                code, out, err = run_cli(["--candidates", str(table), "--root", root], transport)
+                self.assertEqual((code, out), (2, ""))
+                self.assertRegex(err, f"busy.example.test is still busy .HTTP {status}.*run again later")
+                self.assertEqual(len(transport.urls), 3 + 1 + RETRIES)
+                self.assertEqual([row["licensed_version"] for row in read_candidate_rows(table)],
+                                 [VERSION, earlier, ""])
 
     def test_a_stop_before_the_first_source_leaves_the_table_as_it_was(self):
         with TemporaryDirectory() as root:

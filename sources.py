@@ -29,7 +29,7 @@ import xml.etree.ElementTree as ET
 import zlib
 
 from attempts import first_attempt_recorded
-from harvest import COLUMNS, MIN_DELAY, NS, RETRIES, RetryAfterTooLong, busy_wait, tsv_writer
+from harvest import COLUMNS, MIN_DELAY, NS, RETRIES, ServerBusy, busy_wait, still_busy, tsv_writer
 
 
 LOG = logging.getLogger(__name__)
@@ -334,7 +334,7 @@ def raise_if_final(url, error):
 class SourceClient:
     """Sends requests at least `delay` seconds apart, retrying transport errors.
 
-    `RetryAfterTooLong` is no `SourceUnavailable`: it ends the run, not the look-up of one source.
+    `ServerBusy` is no `SourceUnavailable`: it ends the run, not the look-up of one source.
     """
 
     def __init__(self, fetch, sleep, delay):
@@ -356,6 +356,8 @@ class SourceClient:
             except (OSError, HTTPException) as error:
                 failure, wait = error, None
             if failures >= RETRIES:
+                if wait is not None:
+                    raise still_busy(failure) from failure
                 raise TransportFailed(f"{url}: {type(failure).__name__}: {failure}") from failure
             failures += 1
             self._wait = max(wait or 0, self._delay)
@@ -692,7 +694,7 @@ def prepare_sources(selected, config, papers_dir, client):
     for row in selected:
         try:
             bundle = gather_sources(row, config, papers_dir, client)
-        except RetryAfterTooLong:
+        except ServerBusy:
             raise
         except (ValueError, OSError) as failure:
             LOG.error("%s: pre-check failure (%s)", row["id"], failure)
