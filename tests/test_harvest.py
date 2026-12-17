@@ -1,5 +1,7 @@
 import contextlib
 import csv
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 import http.client
 import io
 from pathlib import Path
@@ -52,6 +54,28 @@ def run_with_fake_fetch(responses, sets=("physics:astro-ph:EP",)):
         with path.open(newline="") as stream:
             assert list(csv.DictReader(stream, delimiter="\t")) == rows
     return calls, sleeps, rows
+
+
+def run_until_stopped(responses, sets=("physics:astro-ph:EP",), flags=()):
+    """(requests, waits, message, finished output exists) of a harvest that stops with an error."""
+    config = test_config(list(sets))
+    calls, sleeps = [], []
+    with tempfile.TemporaryDirectory() as root:
+        path = Path(root) / "pla.tsv"
+        args = parse_args(["--until", "2026-12-20", "--out", str(path), *flags], config)
+        try:
+            harvest(config, args, fake_fetch(responses, calls), sleeps.append)
+        except ValueError as stopped:
+            return calls, sleeps, str(stopped), path.exists()
+    raise AssertionError("the harvest did not stop")
+
+
+def busy_answer(status, headers):
+    return HTTPError("https://oaipmh.arxiv.org/oai?verb=ListRecords", status, "busy", headers, None)
+
+
+def http_date(from_now):
+    return format_datetime(datetime.now(timezone.utc) + from_now, usegmt=True)
 
 
 def by_id(rows, id_suffix):
@@ -162,10 +186,40 @@ class Harvest(unittest.TestCase):
         _, sleeps, _ = run_with_fake_fetch([busy, PAGE1, PAGE2])
         self.assertEqual(sleeps, [20, 3])
 
-    def test_a_huge_retry_after_is_capped(self):
-        busy = HTTPError("", 503, "", {"Retry-After": "999999999"}, None)
-        _, sleeps, _ = run_with_fake_fetch([busy, PAGE1, PAGE2])
-        self.assertEqual(sleeps, [MAX_RETRY_AFTER_S, 3])
+    def test_a_busy_answer_that_names_no_wait_is_waited_out_at_the_full_length(self):
+        for status in (429, 503):
+            for headers in ({}, {"Retry-After": "soon"}, {"Retry-After": "0"},
+                            {"Retry-After": http_date(timedelta(hours=-1))}):
+                with self.subTest(status=status, headers=headers):
+                    calls, sleeps, _ = run_with_fake_fetch([busy_answer(status, headers), PAGE1, PAGE2])
+                    self.assertEqual(sleeps, [MAX_RETRY_AFTER_S, 3])
+                    self.assertEqual(calls[0], calls[1])
+
+    def test_busy_answers_that_name_no_wait_count_as_busy(self):
+        for status in (429, 503):
+            with self.subTest(status=status):
+                calls, sleeps, _, _ = run_until_stopped([busy_answer(status, {})] * 50)
+                self.assertEqual(len(calls), MAX_BUSY_RETRIES + 1)
+                self.assertEqual(sleeps, [MAX_RETRY_AFTER_S] * MAX_BUSY_RETRIES)
+
+    def test_a_retry_after_longer_than_the_limit_stops_the_run_and_is_named(self):
+        tomorrow = http_date(timedelta(days=1))
+        for status in (429, 503):
+            for asked, named in (("601", "601 s"), ("9" * 30, "9" * 30), (tomorrow, tomorrow)):
+                with self.subTest(status=status, asked=asked):
+                    calls, sleeps, message, published = run_until_stopped(
+                        [PAGE1, busy_answer(status, {"Retry-After": asked})])
+                    self.assertEqual((len(calls), sleeps, published), (2, [3], False))
+                    self.assertRegex(message, "physics:astro-ph:EP.*page2token.*oaipmh.arxiv.org")
+                    self.assertIn(f"HTTP {status}", message)
+                    self.assertIn(named, message)
+
+    def test_the_longest_retry_after_within_the_limit_is_waited_out(self):
+        for status in (429, 503):
+            with self.subTest(status=status):
+                busy = busy_answer(status, {"Retry-After": str(MAX_RETRY_AFTER_S)})
+                _, sleeps, _ = run_with_fake_fetch([busy, PAGE1, PAGE2])
+                self.assertEqual(sleeps, [MAX_RETRY_AFTER_S, 3])
 
     def test_a_server_that_stays_busy_ends_the_run_with_set_and_token(self):
         calls, sleeps = [], []
@@ -189,11 +243,11 @@ class Harvest(unittest.TestCase):
 
     def test_the_configured_delay_stays_the_minimum_wait_on_a_busy_answer(self):
         config = test_config(["physics:astro-ph:EP"])
-        for delay, retry_after, expected in ((900, "20", 900), (900, "999999999", 900),
-                                             (30, "20", 30), (3, "999999999", MAX_RETRY_AFTER_S)):
-            with self.subTest(delay=delay, retry_after=retry_after):
+        for delay, headers, expected in ((900, {"Retry-After": "20"}, 900), (900, {}, 900),
+                                         (30, {"Retry-After": "20"}, 30), (30, {}, MAX_RETRY_AFTER_S)):
+            with self.subTest(delay=delay, headers=headers):
                 config["delay_s"] = delay
-                busy = HTTPError("", 503, "", {"Retry-After": retry_after}, None)
+                busy = HTTPError("", 503, "", headers, None)
                 with tempfile.TemporaryDirectory() as root:
                     args = parse_args(["--until", "2026-12-20", "--out", f"{root}/x.tsv"], config)
                     sleeps = []

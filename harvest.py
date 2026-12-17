@@ -6,13 +6,14 @@ import os
 from datetime import date, datetime, timezone
 from email.utils import parsedate_to_datetime
 from http.client import HTTPException
+from math import ceil
 from pathlib import Path
 import re
 import sys
 import time
 import tomllib
 from urllib.error import HTTPError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 from urllib.request import Request, urlopen
 import xml.etree.ElementTree as ET
 
@@ -27,14 +28,18 @@ COLUMNS = (
 MIN_DELAY = 3  # V3 L1652: minimum seconds between requests.
 READ_TIMEOUT_S = 300  # arXiv builds the first page of a years-long range for more than 30 s.
 RETRIES = 2  # M15 Task 8: two retries for ordinary transport errors.
-MAX_RETRY_AFTER_S = 600  # A longer Retry-After is waited out at this length, not obeyed.
-MAX_BUSY_RETRIES = 5  # Consecutive 429/503 answers with Retry-After before the run stops.
+MAX_RETRY_AFTER_S = 600  # The wait when a busy server names none; a longer Retry-After stops the run.
+MAX_BUSY_RETRIES = 5  # Consecutive 429/503 answers before the run stops.
 MAX_PAGES = 1000  # Per set; a harvest of ~1000 records per page is far below this.
 WITHDRAWN = re.compile(
     r"\b(?:withdrawn\s+(?:by|due|because|at)|"
     r"(?:paper|article|submission|manuscript|preprint|version)\s+"
     r"(?:(?:has been|was|is)\s+)?withdrawn|withdrawn[.!]?$)", re.IGNORECASE,
 )
+
+
+class RetryAfterTooLong(ValueError):
+    """A busy server allows the next request only after a longer wait than a run makes."""
 
 
 def csv_list(value):
@@ -195,15 +200,23 @@ def retry_after(value):
 
 
 def busy_wait(exc, delay):
-    """Seconds to wait after a 429/503 with Retry-After, else None.
+    """Seconds to wait after a busy answer (429 or 503), or None for any other error.
 
-    The configured delay is the minimum; the server's request is capped.
+    The configured delay is the minimum. A server that names no time still to come gets the
+    longest wait, and one that asks for more than that raises `RetryAfterTooLong`.
     """
-    if isinstance(exc, HTTPError) and exc.code in (429, 503) and exc.headers:
-        asked = retry_after(exc.headers.get("Retry-After"))
-        if asked is not None:
-            return max(delay, min(asked, MAX_RETRY_AFTER_S))
-    return None
+    if not (isinstance(exc, HTTPError) and exc.code in (429, 503)):
+        return None
+    header = exc.headers.get("Retry-After") if exc.headers else None
+    asked = retry_after(header)
+    if asked is None or asked <= 0:
+        return max(delay, MAX_RETRY_AFTER_S)
+    if asked > MAX_RETRY_AFTER_S:
+        raise RetryAfterTooLong(
+            f"{urlsplit(exc.url).hostname} answered HTTP {exc.code} with Retry-After: {header} "
+            f"({ceil(asked)} s from now), longer than the {MAX_RETRY_AFTER_S} s a run waits; "
+            "run again after that time")
+    return max(delay, asked)
 
 
 def fetch_page(url, fetch, sleep, delay):
@@ -212,17 +225,16 @@ def fetch_page(url, fetch, sleep, delay):
         try:
             return parse_page(fetch(url))
         except (OSError, HTTPException) as exc:  # URLError and timeouts are OSErrors.
-            wait = busy_wait(exc, delay)
             if isinstance(exc, HTTPError):
                 exc.close()
+            wait = busy_wait(exc, delay)
             if wait is not None:
                 if busy >= MAX_BUSY_RETRIES:
                     raise
                 busy += 1
             else:
-                # Any other error, including a 429/503 without a usable Retry-After,
-                # is retried after the normal delay, at most RETRIES times. It also ends
-                # the run of consecutive busy answers.
+                # Any other error is retried after the normal delay, at most RETRIES times.
+                # It also ends the run of consecutive busy answers.
                 busy = 0
                 if failures >= RETRIES:
                     raise
