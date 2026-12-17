@@ -3,8 +3,9 @@
 import argparse
 import csv
 import os
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from functools import partial
 from http.client import HTTPException
 from math import ceil
 from pathlib import Path
@@ -30,7 +31,8 @@ READ_TIMEOUT_S = 300  # arXiv builds the first page of a years-long range for mo
 RETRIES = 2  # M15 Task 8: two retries for ordinary transport errors.
 MAX_RETRY_AFTER_S = 600  # The wait when a busy server names none; a longer Retry-After stops the run.
 MAX_BUSY_RETRIES = 5  # Consecutive 429/503 answers before the run stops.
-MAX_PAGES = 1000  # Per set; a harvest of ~1000 records per page is far below this.
+MAX_PAGES = 1000  # Per set, over all its windows; ~1000 records per page stay far below this.
+WINDOW_MONTHS = 12  # arXiv did not answer one request for twelve years (live, 2026-12-17).
 WITHDRAWN = re.compile(
     r"\b(?:withdrawn\s+(?:by|due|because|at)|"
     r"(?:paper|article|submission|manuscript|preprint|version)\s+"
@@ -59,11 +61,19 @@ def iso_date(value):
     raise argparse.ArgumentTypeError("expected YYYY-MM-DD")
 
 
+def positive_int(value):
+    if value.isascii() and value.isdecimal() and int(value) > 0:
+        return int(value)
+    raise argparse.ArgumentTypeError("expected a positive whole number")
+
+
 def parse_args(argv, config=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, default=Path("config.toml"))
     parser.add_argument("--until", type=iso_date, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--window-months", type=positive_int, default=WINDOW_MONTHS,
+                        help="calendar months of datestamps per request (default: %(default)s)")
     for key in ("sets", "categories", "tags"):
         parser.add_argument(f"--{key}", type=csv_list)
     args = parser.parse_args(argv)
@@ -243,60 +253,125 @@ def fetch_page(url, fetch, sleep, delay):
             sleep(wait)
 
 
-def position(set_name, token):
-    return f"set {set_name}, resumption token {token or '(initial)'}"
+def date_windows(start, until, months):
+    """Consecutive (from, until) dates, both inclusive, that cover `start` to `until` exactly.
+
+    A window is `months` whole calendar months; only the range's own ends cut one short.
+    """
+    first, last = date.fromisoformat(start), date.fromisoformat(until)
+    later_months = range(month_number(first) + months, month_number(last) + 1, months)
+    starts = [first, *map(first_of_month, later_months)]
+    ends = [*(later - timedelta(days=1) for later in starts[1:]), last]
+    return [(begin.isoformat(), end.isoformat()) for begin, end in zip(starts, ends)]
 
 
-def collect(config, args, fetch, sleep):
+def month_number(day):
+    return day.year * 12 + day.month - 1
+
+
+def first_of_month(number):
+    year, month = divmod(number, 12)
+    return date(year, month + 1, 1)
+
+
+def position(set_name, window, token):
+    first, last = window
+    return f"set {set_name}, window {first} to {last}, resumption token {token or '(initial)'}"
+
+
+def page_params(config, set_name, window, token):
+    if token:
+        return {"verb": "ListRecords", "resumptionToken": token}
+    first, last = window
+    return {"verb": "ListRecords", "metadataPrefix": config["metadata_prefix"],
+            "set": set_name, "from": first, "until": last}
+
+
+def paced_pages(config, fetch, sleep):
+    """`get_page(params)` for a whole run: the delay stands between every two requests."""
+    delay = max(MIN_DELAY, config["delay_s"])
+    requested = False
+
+    def get_page(params):
+        nonlocal requested
+        if requested:
+            sleep(delay)
+        requested = True
+        return fetch_page(config["endpoint"] + "?" + urlencode(params), fetch, sleep, delay)
+
+    return get_page
+
+
+def window_pages(config, set_name, window, pages_left, get_page):
+    """Yield the records of each page of one window; any stop names where it happened."""
+    token = None
+    tokens = set()
+    while True:
+        try:
+            if len(tokens) >= pages_left:
+                raise ValueError(f"more than {MAX_PAGES} pages")
+            records, next_token = get_page(page_params(config, set_name, window, token))
+            if next_token in tokens:
+                raise ValueError("repeated resumption token")
+        except (ValueError, OSError, HTTPException) as exc:
+            raise ValueError(f"{position(set_name, window, token)}: {exc}") from exc
+        yield records
+        if not next_token:
+            return
+        token = next_token
+        tokens.add(token)
+
+
+def set_pages(config, set_name, windows, get_page):
+    """Yield the records of each page of one set, window after window."""
+    pages = 0
+    for window in windows:
+        for records in window_pages(config, set_name, window, MAX_PAGES - pages, get_page):
+            pages += 1
+            yield records
+
+
+def write_new_rows(records, rows, writer, make_row):
+    """Write the records whose id is not in `rows` yet, and add them to it."""
+    for record in records:
+        source_id = record["source_id"]
+        if source_id not in rows:
+            rows[source_id] = make_row(record)
+            writer.writerow(rows[source_id])
+
+
+def require_usable_request(config, args):
     if not config.get("contact", "").strip():
         raise ValueError("config.toml harvest contact must be a team address")
     if args.until < config["from"]:
         raise ValueError("--until precedes the configured harvest start")
     if args.out.exists():
         raise FileExistsError(f"output already exists: {args.out}")
+
+
+def row_maker(tags):
     fields = dict(table_rows(ROOT / "tables/fields.tsv"))
-    keywords = [(tag, word) for tag, word in table_rows(ROOT / "tables/keywords.tsv")
-                if tag in args.tags]
+    keywords = [(tag, word) for tag, word in table_rows(ROOT / "tables/keywords.tsv") if tag in tags]
+    return partial(to_row, fields_table=fields, keywords=keywords)
+
+
+def collect(config, args, fetch, sleep):
+    require_usable_request(config, args)
+    make_row = row_maker(args.tags)
+    windows = date_windows(config["from"], args.until, args.window_months)
+    get_page = paced_pages(config, fetch, sleep)
     tmp = args.out.with_name(args.out.name + ".tmp")
     rows = {}
     seen = 0
-    delay = max(MIN_DELAY, config["delay_s"])
-    requested = False
     with tmp.open("x", encoding="utf-8", newline="") as stream:
         writer = tsv_writer(stream)
         writer.writeheader()
         for set_name in args.sets:
-            token = None
-            tokens = set()
-            while True:
-                params = {"verb": "ListRecords", "resumptionToken": token} if token else {
-                    "verb": "ListRecords", "metadataPrefix": config["metadata_prefix"],
-                    "set": set_name, "from": config["from"], "until": args.until,
-                }
-                if requested:
-                    sleep(delay)
-                requested = True
-                url = config["endpoint"] + "?" + urlencode(params)
-                try:
-                    records, next_token = fetch_page(url, fetch, sleep, delay)
-                    if next_token and next_token in tokens:
-                        raise ValueError("repeated resumption token")
-                except (ValueError, OSError, HTTPException) as exc:
-                    raise ValueError(f"{position(set_name, token)}: {exc}") from exc
+            for records in set_pages(config, set_name, windows, get_page):
                 seen += len(records)
-                for record in records:
-                    source_id = record["source_id"]
-                    if (source_id not in rows and keep(record, args.categories)
-                            and created_in_range(record, config["from"], args.until)):
-                        row = to_row(record, fields, keywords)
-                        rows[source_id] = row
-                        writer.writerow(row)
-                if not next_token:
-                    break
-                token = next_token
-                tokens.add(token)
-                if len(tokens) >= MAX_PAGES:  # One more page would pass the cap.
-                    raise ValueError(f"{position(set_name, token)}: more than {MAX_PAGES} pages")
+                wanted = [record for record in records if keep(record, args.categories)
+                          and created_in_range(record, config["from"], args.until)]
+                write_new_rows(wanted, rows, writer, make_row)
     # Publish atomically without replacing a destination created during the run.
     os.link(tmp, args.out)
     tmp.unlink()
