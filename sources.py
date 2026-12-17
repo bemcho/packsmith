@@ -29,7 +29,7 @@ import xml.etree.ElementTree as ET
 import zlib
 
 from attempts import first_attempt_recorded
-from harvest import COLUMNS, MIN_DELAY, NS, RETRIES, busy_wait, tsv_writer
+from harvest import COLUMNS, MIN_DELAY, NS, RETRIES, ServerBusy, busy_wait, still_busy, tsv_writer
 
 
 LOG = logging.getLogger(__name__)
@@ -332,7 +332,10 @@ def raise_if_final(url, error):
 
 
 class SourceClient:
-    """Sends requests at least `delay` seconds apart, retrying transport errors."""
+    """Sends requests at least `delay` seconds apart, retrying transport errors.
+
+    `ServerBusy` is no `SourceUnavailable`: it ends the run, not the look-up of one source.
+    """
 
     def __init__(self, fetch, sleep, delay):
         self._fetch = fetch
@@ -353,6 +356,8 @@ class SourceClient:
             except (OSError, HTTPException) as error:
                 failure, wait = error, None
             if failures >= RETRIES:
+                if wait is not None:
+                    raise still_busy(failure) from failure
                 raise TransportFailed(f"{url}: {type(failure).__name__}: {failure}") from failure
             failures += 1
             self._wait = max(wait or 0, self._delay)
@@ -667,7 +672,9 @@ def read_candidate_rows(path):
     return rows
 
 
-def write_licensed_versions(path, rows, versions):
+def write_licensed_versions(path, rows, bundles):
+    versions = {card_id: bundle.licence_evidence["licensed_version"]
+                for card_id, bundle in bundles.items()}
     updated = [dict(row, licensed_version=versions.get(row["id"], row["licensed_version"]))
                for row in rows]
     buffer = io.StringIO()
@@ -683,14 +690,16 @@ def selected_rows(rows, drafts):
 
 
 def prepare_sources(selected, config, papers_dir, client):
-    """Bundles by card id; a record with invalid required metadata is logged and left out."""
-    bundles = {}
+    """Yield (card id, bundle); a record with invalid required metadata is logged and left out."""
     for row in selected:
         try:
-            bundles[row["id"]] = gather_sources(row, config, papers_dir, client)
+            bundle = gather_sources(row, config, papers_dir, client)
+        except ServerBusy:
+            raise
         except (ValueError, OSError) as failure:
             LOG.error("%s: pre-check failure (%s)", row["id"], failure)
-    return bundles
+        else:
+            yield row["id"], bundle
 
 
 def summary_line(bundles, failed):
@@ -720,11 +729,13 @@ def sources_main(argv, config=None, fetch=None, sleep=time.sleep):
         rows = read_candidate_rows(args.candidates)
         selected = selected_rows(rows, args.root / "drafts")
         client = SourceClient(fetch, sleep, request_delay(config))
-        bundles = prepare_sources(selected, config, args.root / "papers", client)
-        if bundles:
-            versions = {card_id: bundle.licence_evidence["licensed_version"]
-                        for card_id, bundle in bundles.items()}
-            write_licensed_versions(args.candidates, rows, versions)
+        bundles = {}
+        try:
+            for card_id, bundle in prepare_sources(selected, config, args.root / "papers", client):
+                bundles[card_id] = bundle
+        finally:  # A run that stops early keeps the versions it resolved.
+            if bundles:
+                write_licensed_versions(args.candidates, rows, bundles)
     except (OSError, ValueError, KeyError) as error:
         print(f"sources: {error}", file=sys.stderr)
         return 2

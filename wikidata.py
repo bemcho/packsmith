@@ -1,7 +1,8 @@
 """Read Wikidata items and searches. Its structured data is CC0; no other text of the site is used.
 
 An imported helper: `fetch(url)` returns the reply or raises, as `SourceClient.get` does. Anything but
-a usable reply raises `WikidataUnavailable`, so an outage is never taken for an empty answer.
+a usable reply raises `WikidataUnavailable`, so an outage is never taken for an empty answer. Only
+`ServerBusy` passes through: it ends the run, so that Wikidata is not asked again.
 """
 
 from dataclasses import dataclass
@@ -10,6 +11,7 @@ import json
 import re
 from urllib.parse import urlencode
 
+from harvest import ServerBusy
 from sources import SourceUnavailable
 
 
@@ -56,6 +58,8 @@ def item_page(item_id):
 def read_reply(query, fetch):
     try:
         reply = json.loads(fetch(f"{API}?{urlencode({**query, 'format': 'json'})}"))
+    except ServerBusy:
+        raise
     except (SourceUnavailable, OSError, HTTPException, ValueError, RecursionError) as error:
         raise WikidataUnavailable("Wikidata look-up failed") from error
     if not isinstance(reply, dict) or "error" in reply:

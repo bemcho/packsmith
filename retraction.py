@@ -3,7 +3,8 @@
 An imported helper: `retraction(candidate, fetch, today)` returns a `RetractionResult` and prints
 nothing; the calling script reports. `item_retraction` does the same for a Primer, whose own record is
 its Wikidata item. `fetch(url)` returns the response body (bytes or text) or
-raises; pass `SourceClient.get` to get the workshop's pacing and retries.
+raises; pass `SourceClient.get` to get the workshop's pacing and retries. Its `ServerBusy` passes
+through both look-ups and ends the run: no further view is asked for and no card is judged.
 """
 
 from argparse import ArgumentTypeError
@@ -203,7 +204,7 @@ def attempted(look_up, doi, fetch):
 
 
 def crossref_lookup(doi, fetch):
-    """Both Crossref views, always both attempted; they must agree on the notices.
+    """Both Crossref views, both attempted even when one fails; they must agree on the notices.
 
     The reverse view's error comes first, so `NOT_HELD` is reported only while Crossref answers.
     """

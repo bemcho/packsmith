@@ -13,6 +13,7 @@ import logging
 import re
 from urllib.parse import urlsplit
 
+from harvest import ServerBusy
 from retraction import is_date
 from sources import NotFound, SourceBundle, SourceUnavailable
 from wikidata import WIKIDATA, item_page, items, listed_notices
@@ -295,7 +296,7 @@ def verified_text(work, fetch):
         raw = fetch(source.text_url)
     except NotFound as gone:
         raise MaterialUnavailable("the verified text is no longer at its address") from gone
-    except SourceUnavailable as outage:
+    except (SourceUnavailable, ServerBusy) as outage:
         raise unreadable_text(work, str(outage)) from outage
     if sha256(raw).hexdigest() != source.text_sha256:
         raise unreadable_text(work, f"{source.text_url} gave another text than the verified one")

@@ -130,10 +130,21 @@ class Evidence(unittest.TestCase):
             return HTTPError(PD_TEXT_URL, code, "synthetic", {}, io.BytesIO())
 
         for name, fetch in {"maintenance page": lambda url: MAINTENANCE_PAGE, "redirect": refusing(status(302)),
-                            "server error": refusing(status(503)), "timeout": refusing(TimeoutError("timed out")),
+                            "server error": refusing(status(500)), "timeout": refusing(TimeoutError("timed out")),
                             "closed connection": refusing(RemoteDisconnected("closed"))}.items():
             with self.subTest(name), self.assertRaisesRegex(VerifiedTextUnreadable, f"primer:{BELL}.*{PD_TEXT_URL}"):
                 primer_bundle(work, SourceClient(fetch, lambda seconds: None, 0).get)
+
+    def test_a_busy_server_of_a_verified_text_is_named_with_the_work(self):
+        for status in (429, 503):
+            for headers, reason in (({}, "still busy"), ({"Retry-After": "7200"}, "Retry-After: 7200")):
+                with self.subTest(status=status, headers=headers):
+                    def busy(url):
+                        raise HTTPError(url, status, "busy", headers, io.BytesIO())
+
+                    with self.assertRaisesRegex(VerifiedTextUnreadable,
+                                                f"primer:{TIDES}.*scans.example.test.*{reason}"):
+                        primer_bundle(fake_work("verified_pd"), SourceClient(busy, lambda seconds: None, 0).get)
 
     def test_a_verified_text_that_is_not_utf8_names_its_entry(self):
         workshop = PrimerWorkshop(self)
