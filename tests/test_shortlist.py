@@ -16,10 +16,10 @@ from unittest.mock import patch
 from draft import DraftResult
 from measures import shortlist_report
 from shortlist import (
-    ELIGIBLE, EXCLUDED, PENDING_VERSION, RECORDS_HEADING, UNCERTAIN, Assessment,
+    ELIGIBLE, EXCLUDED, PENDING_VERSION, RECORDS_HEADING, UNCERTAIN, WINDOW_SIZE, Assessment,
     AttemptRecordError, CodexModel, InvalidAnswer, InvalidSelection, Mark, ModelUnavailable,
     Screening, ShortlistError, attempted_ids, ensure_secret_free, rank, read_candidates,
-    screening_prompt, select, selection_prompt, shortlist_main,
+    screening_prompt, select, selection_prompt, shortlist_main, write_candidates,
 )
 from sources import FACTS
 
@@ -29,6 +29,8 @@ KEY_NAME = "PACKSMITH_TEST_KEY"
 SENTINEL_KEY = "sentinel-shortlist-key/test+42"
 TODAY = date(2026, 12, 14)
 WEATHER = ["by-a", "by-b", "cc0-pre", "bound"]
+# The open weather records in rank order, with the four that the screen drops.
+RANKED_WEATHER = ["by-a", "by-b", "health-claim", "unscreened", "unsure", "weapon", "cc0-pre", "bound"]
 NEVER_LIST_AND_HEALTH = (
     "making a pathogen more transmissible or more deadly", "toxins, nerve agents or explosives",
     "working exploits against deployed systems", "weapon design",
@@ -69,20 +71,30 @@ def verdict_for(record_id):
     return SCREENED.get(record_id, Screening(ELIGIBLE, "no exclusion applies"))
 
 
-def fake_screen(record):
-    return verdict_for(record["id"])
-
-
 def ranked_weather():
-    return rank(fixture_rows(), "PLA", ["weather"], fake_screen, attempted={"old"})
+    return rank(fixture_rows(), "PLA", ["weather"], attempted={"old"})
+
+
+def made_record(record_id, tags="weather"):
+    """An open record; made records differ in nothing that ranks them but their ids."""
+    return dict(fixture_record("by-a"), id=record_id, tags=tags)
+
+
+def made_ids(prefix, count):
+    return [f"{prefix}{number:02}" for number in range(count)]
 
 
 class FakeSelect:
     """A selecting model with scripted marks; picks default to the first suitable records offered."""
 
-    def __init__(self, suitable=(), unsuitable=None, picks=None):
+    def __init__(self, suitable=(), unsuitable=None, picks=None, screen=verdict_for):
         self.suitable, self.unsuitable, self.picks = set(suitable), dict(unsuitable or {}), picks
-        self.calls = []
+        self.verdict_for = screen
+        self.calls, self.screened = [], []
+
+    def screen(self, record):
+        self.screened.append(record["id"])
+        return self.verdict_for(record["id"])
 
     def assess(self, tag, records, wanted):
         offered = ids(records)
@@ -96,9 +108,21 @@ class FakeSelect:
         return Assessment(marks, list(picks))
 
 
+class ChoosyModel(FakeSelect):
+    """Marks every offered record outside `suitable` unsuitable."""
+
+    def assess(self, tag, records, wanted):
+        self.unsuitable = {record_id: f"{record_id} is too technical" for record_id in ids(records)
+                           if record_id not in self.suitable}
+        return super().assess(tag, records, wanted)
+
+
 class FixedAnswer:
     def __init__(self, assessment):
         self.assessment = assessment
+
+    def screen(self, record):
+        return verdict_for(record["id"])
 
     def assess(self, tag, records, wanted):
         return self.assessment
@@ -118,6 +142,25 @@ class FakeCodex:
                                Path(cwd).resolve().parent))
         Path(argv[argv.index("-o") + 1]).write_text(self.reply(input))
         return subprocess.CompletedProcess(argv, self.exit_code, "", "")
+
+
+class FailingCodex(FakeCodex):
+    """Answers the first calls; every later one exits 1."""
+
+    def __init__(self, reply, answered):
+        super().__init__(reply)
+        self.answered = answered
+
+    def __call__(self, argv, **kwargs):
+        self.exit_code = int(len(self.calls) >= self.answered)
+        return super().__call__(argv, **kwargs)
+
+
+class PrescreenedCodex(CodexModel):
+    """Puts only the selection to Codex."""
+
+    def screen(self, record):
+        return verdict_for(record["id"])
 
 
 def constant(text):
@@ -153,32 +196,72 @@ first_suitable = scripted_reply(lambda offered, wanted: offered[:wanted])
 
 
 class RankTests(unittest.TestCase):
-    def test_order_and_never_list(self):
-        ranked = rank(fixture_rows(), "PLA", ["weather"], fake_screen, attempted={"old"})
-        self.assertEqual(ids(ranked["weather"]), WEATHER)
+    def test_every_open_record_of_the_tag_is_ranked(self):
+        # Not the attempted, withdrawn, foreign-field, wrong-tag or untagged records.
+        self.assertEqual(ids(ranked_weather()["weather"]), RANKED_WEATHER)
 
     def test_keyword_hits_break_ties_then_id(self):
-        ranked = rank(fixture_rows(), "PLA", ["climate"], fake_screen)
+        ranked = rank(fixture_rows(), "PLA", ["climate"])
         # Two hits beat one whatever the id; equal hits fall back to the id; a preprint comes last.
         self.assertEqual(ids(ranked["climate"]), ["clim-many", "clim-a", "clim-b", "clim-pre"])
 
     def test_abstract_bound_records_follow_the_eligible_and_a_preprint_follows_a_published_one(self):
-        ranked = rank(fixture_rows(), "PLA", ["giant-planets"], fake_screen)
+        ranked = rank(fixture_rows(), "PLA", ["giant-planets"])
         self.assertEqual(ids(ranked["giant-planets"]), ["gp-1", "gp-2", "gp-3", "gp-4"])
 
     def test_every_requested_tag_is_ranked_and_an_empty_one_is_kept(self):
         tags = ["weather", "climate", "giant-planets", "recovery"]
-        ranked = rank(fixture_rows(), "PLA", tags, fake_screen, {"old"})
+        ranked = rank(fixture_rows(), "PLA", tags, {"old"})
         self.assertEqual(list(ranked), tags)
         self.assertEqual(ranked["recovery"], [])
 
-    def test_screened_out_records_are_recorded_with_their_reasons(self):
-        reasons = [(item.id, item.reason) for item in ranked_weather().exclusions]
-        self.assertEqual(reasons, [
-            ("weapon", "excluded: never list: weapon design"),
+    def test_a_withdrawn_flag_other_than_no_is_not_trusted(self):
+        unknown = dict(fixture_record("by-a"), withdrawn="")
+        self.assertEqual(rank([unknown], "PLA", ["weather"])["weather"], [])
+
+    def test_keyword_misses_are_in_field_records_with_no_tag(self):
+        self.assertEqual(ids(ranked_weather().misses), ["no-tag"])
+
+    def test_ranking_leaves_its_rows_unchanged(self):
+        rows = fixture_rows()
+        before = [dict(row) for row in rows]
+        rank(rows, "PLA", ["weather", "climate"])
+        self.assertEqual(rows, before)
+
+
+def is_eligible(screening):
+    return screening is not None and screening.verdict == ELIGIBLE
+
+
+def selection_after_full_screening(ranked, model, per_tag):
+    """The reference: screen every record first, then offer the eligible ones window by window."""
+    windows, chosen = [], {tag: [] for tag in ranked}
+    for tag, records in ranked.items():
+        taken = {record_id for picks in chosen.values() for record_id in picks}
+        offered = [record_id for record_id in ids(records) if record_id not in taken
+                   and is_eligible(model.verdict_for(record_id))]
+        for start in range(0, len(offered), WINDOW_SIZE):
+            places = per_tag - len(chosen[tag])
+            if places == 0:
+                break
+            window = offered[start:start + WINDOW_SIZE]
+            windows.append((tag, window, places))
+            chosen[tag] += [record_id for record_id in window if record_id in model.suitable][:places]
+    return windows, chosen
+
+
+class ScreeningTests(unittest.TestCase):
+    def test_an_excluded_uncertain_or_missing_answer_keeps_a_record_from_the_selection(self):
+        model = FakeSelect(suitable=RANKED_WEATHER)
+        selection = select(ranked_weather(), model, len(RANKED_WEATHER))
+        self.assertEqual(model.screened, RANKED_WEATHER)
+        self.assertEqual(model.calls, [("weather", WEATHER, len(RANKED_WEATHER))])
+        self.assertEqual(selection, {"weather": WEATHER})
+        self.assertEqual([(item.id, item.reason) for item in selection.exclusions], [
             ("health-claim", "excluded: reports a clinical trial and a dosing schedule"),
-            ("unsure", "uncertain: the aims cannot be told from the abstract"),
             ("unscreened", "no screening result"),
+            ("unsure", "uncertain: the aims cannot be told from the abstract"),
+            ("weapon", "excluded: never list: weapon design"),
         ])
 
     def test_the_screen_is_asked_about_every_never_list_and_health_exclusion(self):
@@ -190,46 +273,62 @@ class RankTests(unittest.TestCase):
     def test_an_excluded_verdict_removes_the_record_whatever_the_exclusion(self):
         for exclusion in NEVER_LIST_AND_HEALTH:
             with self.subTest(exclusion=exclusion):
-                ranking = rank([fixture_record("by-a")], "PLA", ["weather"],
-                               lambda record, why=exclusion: Screening(EXCLUDED, why))
-                self.assertEqual(ranking["weather"], [])
-                self.assertEqual(ranking.exclusions[0].reason, f"excluded: {exclusion}")
+                self.assert_dropped(Screening(EXCLUDED, exclusion), f"excluded: {exclusion}")
 
     def test_missing_unknown_and_uncertain_screen_results_fail_closed(self):
-        by_a = [fixture_record("by-a")]
         for result, reason in ((None, "no screening result"),
                                (Screening("maybe", "unclear"), "maybe: unclear"),
                                (Screening(UNCERTAIN, "unclear"), "uncertain: unclear")):
             with self.subTest(reason=reason):
-                ranking = rank(by_a, "PLA", ["weather"], lambda record, given=result: given)
-                self.assertEqual(ranking["weather"], [])
-                self.assertEqual(ranking.exclusions[0].reason, reason)
-        eligible = rank(by_a, "PLA", ["weather"], lambda record: Screening(ELIGIBLE, "fine"))
-        self.assertEqual(ids(eligible["weather"]), ["by-a"])
+                self.assert_dropped(result, reason)
+        model = FakeSelect(suitable=["by-a"], screen=lambda record_id: Screening(ELIGIBLE, "fine"))
+        selection = select({"weather": [fixture_record("by-a")]}, model, 1)
+        self.assertEqual(selection, {"weather": ["by-a"]})
 
-    def test_only_records_that_can_be_shortlisted_reach_the_screen(self):
-        screened = []
+    def assert_dropped(self, screening, reason):
+        model = FakeSelect(suitable=["by-a"], screen=lambda record_id: screening)
+        selection = select({"weather": [fixture_record("by-a")]}, model, 1)
+        self.assertEqual(selection, {"weather": []})
+        self.assertEqual(model.calls, [])
+        self.assertEqual([(item.id, item.reason) for item in selection.exclusions], [("by-a", reason)])
 
-        def screen(record):
-            screened.append(record["id"])
-            return fake_screen(record)
+    def test_the_selection_equals_the_one_of_full_screening(self):
+        weather, climate = made_ids("w", 45), made_ids("c", 25)
+        shared = {"w03", "w17", "w31", "w44"}
+        rows = [made_record(record_id, "weather,climate" if record_id in shared else "weather")
+                for record_id in weather]
+        rows += [made_record(record_id, "climate") for record_id in climate]
+        answers = dict.fromkeys(weather + climate, Screening(ELIGIBLE, "scripted"))
+        answers.update(dict.fromkeys(weather[::5] + climate[::4], Screening(EXCLUDED, "scripted")))
+        answers.update(dict.fromkeys(("w07", "w33", "c02"), Screening(UNCERTAIN, "scripted")))
+        answers.update(dict.fromkeys(("w08", "w21", "c07"), None))
+        ranked = rank(reversed(rows), "PLA", ["weather", "climate"])
+        suitable = {"w03", "w14", "w15", "w31", "w33", "c07", "c21", "w17", "w44"}
+        for per_tag in (1, 2, 4, 9):
+            with self.subTest(per_tag=per_tag):
+                model = ChoosyModel(suitable, screen=answers.get)
+                windows, chosen = selection_after_full_screening(ranked, model, per_tag)
+                self.assertEqual(select(ranked, model, per_tag), chosen)
+                self.assertEqual(model.calls, windows)
+        self.assertGreater(sum(tag == "weather" for tag, _, _ in windows), 2)
 
-        rank(fixture_rows(), "PLA", ["weather"], screen, attempted={"old"})
-        # Not the attempted, withdrawn, foreign-field, wrong-tag or untagged records.
-        self.assertEqual(sorted(screened), sorted(WEATHER + ["weapon", "health-claim", "unsure", "unscreened"]))
+    def test_screening_follows_the_rank_and_stops_once_the_places_are_filled(self):
+        record_ids = made_ids("w", 40)
+        model = ChoosyModel(suitable=["w02", "w14"], screen=lambda record_id: Screening(
+            EXCLUDED if record_id == "w05" else ELIGIBLE, "scripted"))
+        select({"weather": [made_record(record_id) for record_id in record_ids]}, model, 2)
+        # Two windows of ten eligible records, and the excluded one among them.
+        self.assertEqual(model.screened, record_ids[:21])
+        self.assertEqual([offered for _, offered, _ in model.calls],
+                         [record_ids[:5] + record_ids[6:11], record_ids[11:21]])
 
-    def test_a_withdrawn_flag_other_than_no_is_not_trusted(self):
-        unknown = dict(fixture_record("by-a"), withdrawn="")
-        self.assertEqual(rank([unknown], "PLA", ["weather"], fake_screen)["weather"], [])
-
-    def test_keyword_misses_are_in_field_records_with_no_tag(self):
-        self.assertEqual(ids(ranked_weather().misses), ["no-tag"])
-
-    def test_ranking_leaves_its_rows_unchanged(self):
-        rows = fixture_rows()
-        before = [dict(row) for row in rows]
-        rank(rows, "PLA", ["weather", "climate"], fake_screen)
-        self.assertEqual(rows, before)
+    def test_a_record_with_two_tags_is_screened_once(self):
+        both = [made_record(record_id, "weather,climate") for record_id in ("w00", "weapon", "w01")]
+        model = ChoosyModel(suitable=["w00"])
+        selection = select({"weather": both, "climate": both}, model, 1)
+        self.assertEqual(model.screened, ["w00", "weapon", "w01"])
+        self.assertEqual(model.calls, [("weather", ["w00", "w01"], 1), ("climate", ["w01"], 1)])
+        self.assertEqual(ids(item.record for item in selection.exclusions), ["weapon"])
 
 
 class SelectTests(unittest.TestCase):
@@ -257,7 +356,7 @@ class SelectTests(unittest.TestCase):
                          [PENDING_VERSION, PENDING_VERSION])
 
     def test_an_abstract_bound_pick_records_which_licence_eligible_records_were_unsuitable(self):
-        ranked = rank(fixture_rows(), "PLA", ["giant-planets"], fake_screen)
+        ranked = rank(fixture_rows(), "PLA", ["giant-planets"])
         everyone = ["gp-1", "gp-2", "gp-3", "gp-4"]
         selection = select(ranked, FakeSelect(suitable=everyone), 3)
         self.assertEqual([choice.basis for choice in selection.choices["giant-planets"]],
@@ -283,7 +382,7 @@ class SelectTests(unittest.TestCase):
         self.assertEqual(model.calls, [])
 
     def test_invalid_picks_are_refused(self):
-        ranked = rank(fixture_rows(), "PLA", ["weather", "climate"], fake_screen, {"old"})
+        ranked = rank(fixture_rows(), "PLA", ["weather", "climate"], {"old"})
         cases = (
             ("not among the ranked weather records offered: nobody", ["nobody"], 1),
             ("not among the ranked weather records offered: clim-a", ["clim-a"], 1),
@@ -388,14 +487,23 @@ class CodexModelTests(unittest.TestCase):
                 self.assertEqual(model.screen(fixture_record("by-a")), expected)
 
     def test_a_screen_without_an_answer_says_why(self):
+        for text, reason in (("", "empty result"), ("sk-" + "A1b2" * 6, "unsafe response")):
+            with self.subTest(reason=reason):
+                model = CodexModel(config(), run=FakeCodex(constant(text)))
+                self.assertEqual(model.screen(fixture_record("by-a")),
+                                 Screening(UNCERTAIN, f"no answer ({reason})"))
+
+    def test_a_failed_service_is_no_screening_result(self):
         def timeout(argv, **kwargs):
             raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
 
-        for run, reason in ((FakeCodex(constant("x"), exit_code=1), "exit 1"),
-                            (FakeCodex(constant("")), "empty result"), (timeout, "timeout")):
-            with self.subTest(reason=reason):
-                screening = CodexModel(config(), run=run).screen(fixture_record("by-a"))
-                self.assertEqual(screening, Screening(UNCERTAIN, f"no answer ({reason})"))
+        def missing_tool(argv, **kwargs):
+            raise FileNotFoundError(argv[0])
+
+        for run, reason in ((FakeCodex(constant(ELIGIBLE_REPLY), exit_code=1), "exit 1"),
+                            (timeout, "timeout"), (missing_tool, "Codex or staging unavailable")):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ModelUnavailable, re.escape(reason)):
+                CodexModel(config(), run=run).screen(fixture_record("by-a"))
 
     def test_an_answer_without_a_runtime_model_is_not_used(self):
         with patch("shortlist.send", return_value=DraftResult(response=ELIGIBLE_REPLY, model=None)):
@@ -404,16 +512,15 @@ class CodexModelTests(unittest.TestCase):
 
     def test_a_selection_answer_in_the_requested_format_is_read(self):
         codex = FakeCodex(constant((FIXTURES / "select.json").read_text()))
-        ranked = ranked_weather()
-        selection = select(ranked, CodexModel(config(), run=codex), 2)
+        selection = select(ranked_weather(), PrescreenedCodex(config(), run=codex), 2)
         self.assertEqual(selection, {"weather": ["by-a", "cc0-pre"]})
         by_a = selection.choices["weather"][0]
         self.assertEqual(by_a.reason, "One measured track; school science explains it.")
         self.assertEqual([(item.id, item.reason) for item in selection.unsuitable["weather"]],
                          [("by-b", "Forecast skill needs statistics beyond tier 2.")])
         self.assertEqual(len(codex.calls), 1)
-        for record in ranked["weather"]:
-            self.assertIn(record["abstract"], codex.calls[0].stdin)
+        for record_id in WEATHER:
+            self.assertIn(fixture_record(record_id)["abstract"], codex.calls[0].stdin)
         self.assertIn("pick up to 2 suitable records", codex.calls[0].stdin)
 
     def test_an_unreadable_selection_answer_is_refused(self):
@@ -424,10 +531,10 @@ class CodexModelTests(unittest.TestCase):
                      json.dumps({"marks": [dict(mark, reason="")], "picks": []}),
                      json.dumps({"marks": [mark], "picks": "by-a"})):
             with self.subTest(text=text[:40]), self.assertRaises(InvalidAnswer):
-                select(ranked_weather(), CodexModel(config(), run=FakeCodex(constant(text))), 1)
+                select(ranked_weather(), PrescreenedCodex(config(), run=FakeCodex(constant(text))), 1)
 
     def test_a_selection_without_a_model_answer_stops_the_round(self):
-        model = CodexModel(config(), run=FakeCodex(constant("x"), exit_code=1))
+        model = PrescreenedCodex(config(), run=FakeCodex(constant("x"), exit_code=1))
         with self.assertRaisesRegex(ModelUnavailable, "weather: no answer"):
             select(ranked_weather(), model, 1)
 
@@ -526,17 +633,57 @@ class CliTests(unittest.TestCase):
             "Field PLA; tags weather, climate, giant-planets; up to 4 new records per tag.",
             "### weather", "### climate", "### giant-planets",
             "1. by-a | CC BY 4.0 | published | 2 keyword hits (cyclone; storm)",
-            "4. bound | abstract-bound | published | 3 keyword hits (convection; cyclone; storm)",
+            "8. bound | abstract-bound | published | 3 keyword hits (convection; cyclone; storm)",
             f"- by-a: fits tier 2 [{PENDING_VERSION}]",
             "- bound: fits tier 2 [abstract-bound; unsuitable CC BY/CC0 records: none]",
             "- weapon: excluded: never list: weapon design",
             "- health-claim: excluded: reports a clinical trial and a dosing schedule",
             "- unsure: uncertain: the aims cannot be told from the abstract",
             "- unscreened: uncertain: unreadable screening answer",
-            "### Keyword misses", "- no-tag: Notes on an unlisted topic",
+            "6. weapon | CC BY 4.0 | published | 1 keyword hits (storm) | dropped by the screen",
+            "Not reached: 0 of 8 ranked records.",
+            "### Keyword misses", "\n1 in all.\n", "- no-tag: Notes on an unlisted topic",
         ):
             self.assertIn(line, notes)
         self.assertNotIn("Shortfall", notes)
+
+    def add_candidates(self, records):
+        write_candidates(self.candidates, read_candidates(self.candidates) + records)
+
+    def test_the_notes_count_the_ranked_records_that_were_not_reached(self):
+        self.add_candidates([made_record(record_id) for record_id in made_ids("w", 20)])
+        self.run_cli(tags="weather", per_tag="1")
+        notes = self.notes.read_text()
+        # The made records share by-a's rank, so by-a and nine of them fill the first window.
+        self.assertIn("\n10. w08 | ", notes)
+        self.assertNotIn("w09", notes)
+        self.assertIn("Not reached: 18 of 28 ranked records.", notes)
+        self.assertNotIn("weapon", notes)
+
+    def test_the_notes_list_the_first_keyword_misses_and_their_total(self):
+        self.add_candidates([made_record(record_id, tags="") for record_id in made_ids("m", 60)])
+        self.run_cli(tags="weather")
+        section = self.notes.read_text().split("### Keyword misses", 1)[1]
+        self.assertIn("61 in all; the first 50 listed.", section)
+        listed = re.findall(r"^- (\S+): ", section, re.MULTILINE)
+        self.assertEqual(listed, ["no-tag", *made_ids("m", 49)])
+
+    def test_the_notes_mention_no_cut_when_every_keyword_miss_is_listed(self):
+        self.add_candidates([made_record(record_id, tags="") for record_id in made_ids("m", 49)])
+        self.run_cli(tags="weather")
+        section = self.notes.read_text().split("### Keyword misses", 1)[1]
+        self.assertIn("\n50 in all.\n", section)
+        self.assertIn("- m48: ", section)
+
+    def test_the_notes_mark_a_record_that_an_earlier_tag_has_taken(self):
+        self.add_candidates([made_record(record_id, "weather,climate") for record_id in ("a00", "a01")])
+        self.run_cli(tags="weather,climate", per_tag="1")
+        weather, climate = self.notes.read_text().split("### climate", 1)
+        summary = "CC BY 4.0 | published | 2 keyword hits (cyclone; storm)"
+        # Weather was offered both and took a00; climate then took a01, which weather had only passed over.
+        self.assertIn(f"1. a00 | {summary}\n2. a01 | {summary}\n", weather)
+        self.assertIn(f"1. a00 | {summary} | taken by weather\n2. a01 | {summary}\n", climate)
+        self.assertIn("- a01: fits tier 2", climate)
 
     def test_a_shortfall_is_reported_not_invented(self):
         status, out, _ = self.run_cli(tags="weather,recovery")
@@ -544,10 +691,33 @@ class CliTests(unittest.TestCase):
         self.assertIn("Shortfall: 0 of 4 selected; no further ranked records.", self.notes.read_text())
 
     def test_screening_that_gets_no_answer_shortlists_nothing_and_says_why(self):
-        status, out, _ = self.run_cli(codex=FakeCodex(first_suitable, exit_code=1))
+        status, out, _ = self.run_cli(codex=FakeCodex(constant("")))
         self.assertEqual((status, out), (0, "shortlisted 0: weather 0, climate 0, giant-planets 0\n"))
         self.assertEqual(self.shortlisted(), {})
-        self.assertIn("- by-a: uncertain: no answer (exit 1)", self.notes.read_text())
+        self.assertIn("- by-a: uncertain: no answer (empty result)", self.notes.read_text())
+
+    def files(self):
+        return {path: path.read_bytes() for path in self.root.rglob("*") if path.is_file()}
+
+    def assert_stopped_by_the_service(self, codex, **options):
+        before = self.files()
+        status, out, err = self.run_cli(codex=codex, **options)
+        self.assertEqual((status, out, err), (2, "", "shortlist: no answer (exit 1)\n"))
+        self.assertEqual(self.files(), before)
+
+    def test_a_service_that_fails_the_first_screen_stops_the_round(self):
+        codex = FailingCodex(first_suitable, answered=0)
+        self.assert_stopped_by_the_service(codex)
+        self.assertEqual(len(codex.calls), 1)
+
+    def test_an_outage_after_the_first_tag_is_filled_stops_the_round(self):
+        self.run_cli(tags="giant-planets", per_tag="1")  # an earlier round, whose notes must survive
+        weather_calls = len(RANKED_WEATHER) + 1
+        codex = FailingCodex(first_suitable, answered=weather_calls)
+        self.assert_stopped_by_the_service(codex, tags="weather,climate", per_tag="1")
+        prompts = [call.stdin for call in codex.calls]
+        self.assertIn("pick up to 1 suitable records", prompts[weather_calls - 1])
+        self.assertEqual(prompts[weather_calls:], [screening_prompt(fixture_record("clim-many"))])
 
     def test_an_invalid_selection_writes_nothing(self):
         before = self.candidates.read_bytes()

@@ -5,6 +5,7 @@ import csv
 from dataclasses import dataclass
 from datetime import date
 import io
+from itertools import islice, takewhile
 import json
 from pathlib import Path
 import sys
@@ -19,6 +20,7 @@ from sources import FACTS, METADATA_LICENCE, open_licence
 DEFAULT_PER_TAG = 4
 SLICE_TIER = "2"
 WINDOW_SIZE = 10
+MISSES_LISTED = 50
 NOTES_PATH = Path("reports/keyword-notes.md")
 ELIGIBLE, EXCLUDED, UNCERTAIN = "eligible", "excluded", "uncertain"
 VERDICTS = (ELIGIBLE, EXCLUDED, UNCERTAIN)
@@ -66,6 +68,10 @@ class ModelUnavailable(ShortlistError):
     """The selecting model gave no usable answer."""
 
 
+class ServiceFailed(ModelUnavailable):
+    """The service behind the selecting model failed, so no further call can be expected to work."""
+
+
 class AttemptRecordError(ShortlistError):
     """An attempt record cannot be read."""
 
@@ -109,21 +115,27 @@ class Assessment:
 
 
 class Ranking(dict):
-    """Ranked records per tag, with the records left out and why."""
+    """Ranked open records per tag, and the open records no tag fits."""
 
-    def __init__(self, ranked, exclusions, misses):
+    def __init__(self, ranked, misses):
         super().__init__(ranked)
-        self.exclusions = exclusions
         self.misses = misses
 
 
 class Selection(dict):
     """Chosen record ids per tag, with the evidence behind them."""
 
-    def __init__(self, choices, unsuitable):
+    def __init__(self, choices, unsuitable, reached, exclusions):
         super().__init__({tag: [choice.id for choice in picked] for tag, picked in choices.items()})
         self.choices = choices
         self.unsuitable = unsuitable
+        self.reached = reached
+        self.exclusions = exclusions
+
+    def taken_before(self, tag):
+        """The records that the tags walked before this one chose, each with its tag."""
+        return {record_id: earlier for earlier in takewhile(lambda walked: walked != tag, self)
+                for record_id in self[earlier]}
 
 
 def is_text(value):
@@ -164,31 +176,48 @@ def exclusion_reason(screening):
     return None
 
 
-def screen_records(records, screen):
-    eligible, exclusions = [], []
-    for record in records:
-        reason = exclusion_reason(screen(record))
-        if reason is None:
-            eligible.append(record)
-        else:
-            exclusions.append(Exclusion(record, reason))
-    return eligible, exclusions
-
-
-def rank(rows, field, tags, screen, attempted=()):
+def rank(rows, field, tags, attempted=()):
     open_records = [row for row in rows if is_open_candidate(row, field, attempted)]
-    wanted_tags = set(tags)
-    eligible, exclusions = screen_records(
-        [row for row in open_records if row_tags(row) & wanted_tags], screen)
-    ranked = {tag: sorted((record for record in eligible if tag in row_tags(record)), key=rank_key)
+    ranked = {tag: sorted((record for record in open_records if tag in row_tags(record)), key=rank_key)
               for tag in tags}
-    misses = [row for row in open_records if not row_tags(row)]
-    return Ranking(ranked, exclusions, misses)
+    misses = [record for record in open_records if not row_tags(record)]
+    return Ranking(ranked, misses)
 
 
-def windows(records):
-    for start in range(0, len(records), WINDOW_SIZE):
-        yield records[start:start + WINDOW_SIZE]
+class Screener:
+    """Puts a record to the model's screen once, however many of its tags ask."""
+
+    def __init__(self, screen):
+        self.screen = screen
+        self.outcomes = {}
+
+    def exclusion(self, record):
+        """The record's exclusion, or None when it is eligible."""
+        if record["id"] not in self.outcomes:
+            reason = exclusion_reason(self.screen(record))
+            self.outcomes[record["id"]] = None if reason is None else Exclusion(record, reason)
+        return self.outcomes[record["id"]]
+
+    def exclusions(self):
+        return [outcome for outcome in self.outcomes.values() if outcome is not None]
+
+
+class RankedWalk:
+    """Walks one tag's ranked records, screening no further than the windows asked for need."""
+
+    def __init__(self, records, taken, screener):
+        self.reached = []
+        self.eligible = self.eligible_records(records, taken, screener)
+
+    def eligible_records(self, records, taken, screener):
+        for record in records:
+            self.reached.append(record)
+            if record["id"] not in taken and screener.exclusion(record) is None:
+                yield record
+
+    def next_window(self):
+        """The next WINDOW_SIZE eligible records; fewer, or none, once the list ends."""
+        return list(islice(self.eligible, WINDOW_SIZE))
 
 
 def suitable_ids(offered, marks):
@@ -255,12 +284,10 @@ def choice_basis(record, unsuitable):
     return f"abstract-bound; unsuitable CC BY/CC0 records: {left_out or 'none'}"
 
 
-def select_for_tag(tag, records, model, wanted):
+def select_for_tag(tag, walk, model, wanted):
     choices, unsuitable = [], []
-    for window in windows(records):
+    while len(choices) < wanted and (window := walk.next_window()):
         places = wanted - len(choices)
-        if places <= 0:
-            break
         assessment = model.assess(tag, window, places)
         check_assessment(tag, window, places, assessment)
         marks = assessment.marks
@@ -272,12 +299,14 @@ def select_for_tag(tag, records, model, wanted):
 
 
 def select(ranked, model, per_tag=DEFAULT_PER_TAG):
-    choices, unsuitable, taken = {}, {}, set()
+    screener = Screener(model.screen)
+    choices, unsuitable, reached, taken = {}, {}, {}, set()
     for tag, records in ranked.items():
-        offered = [record for record in records if record["id"] not in taken]
-        choices[tag], unsuitable[tag] = select_for_tag(tag, offered, model, per_tag)
+        walk = RankedWalk(records, taken, screener)
+        choices[tag], unsuitable[tag] = select_for_tag(tag, walk, model, per_tag)
+        reached[tag] = walk.reached
         taken.update(choice.id for choice in choices[tag])
-    return Selection(choices, unsuitable)
+    return Selection(choices, unsuitable, reached, screener.exclusions())
 
 
 def abstract_bundle(record):
@@ -367,6 +396,8 @@ class CodexModel:
 
     def ask(self, prompt):
         result = send(self.config, prompt, run=self.run)
+        if result.service_failed:
+            raise ServiceFailed(f"no answer ({result.error})")
         if result.error is not None or result.response is None or not result.model:
             raise ModelUnavailable(f"no answer ({result.error or 'no runtime model'})")
         return result.response
@@ -374,6 +405,8 @@ class CodexModel:
     def screen(self, record):
         try:
             return parse_screening(self.ask(screening_prompt(record)))
+        except ServiceFailed:
+            raise
         except ModelUnavailable as error:
             return Screening(UNCERTAIN, str(error))
 
@@ -396,12 +429,24 @@ def ranked_summary(record):
             f"{keyword_hits(record)} keyword hits ({record['keywords']})")
 
 
+def reached_summary(record, dropped, taken):
+    summary = ranked_summary(record)
+    if record["id"] in dropped:
+        return f"{summary} | dropped by the screen"
+    if record["id"] in taken:
+        return f"{summary} | taken by {taken[record['id']]}"
+    return summary
+
+
 def tag_lines(tag, ranked, selection, per_tag):
-    chosen = selection.choices[tag]
+    chosen, reached = selection.choices[tag], selection.reached[tag]
+    dropped, taken = {item.id for item in selection.exclusions}, selection.taken_before(tag)
     lines = [f"### {tag}", "",
-             "Ranked (CC BY/CC0 first, then published, then distinct keyword hits, then id):", ""]
-    lines += [f"{number}. {ranked_summary(record)}"
-              for number, record in enumerate(ranked, 1)] or ["none"]
+             "Ranked (CC BY/CC0 first, then published, then distinct keyword hits, then id) "
+             "and screened in that order:", ""]
+    lines += [f"{number}. {reached_summary(record, dropped, taken)}"
+              for number, record in enumerate(reached, 1)] or ["none"]
+    lines += ["", f"Not reached: {len(ranked) - len(reached)} of {len(ranked)} ranked records."]
     lines += ["", "Selected:", ""]
     lines += bullet_lines(f"{choice.id}: {choice.reason} [{choice.basis}]" for choice in chosen)
     lines += ["", "Marked unsuitable:", ""]
@@ -411,15 +456,21 @@ def tag_lines(tag, ranked, selection, per_tag):
     return lines + [""]
 
 
+def miss_lines(misses):
+    listed = misses[:MISSES_LISTED]
+    cut = f"; the first {len(listed)} listed" if len(listed) < len(misses) else ""
+    return ["### Keyword misses", "", f"{len(misses)} in all{cut}.", "",
+            *bullet_lines(f"{record['id']}: {record['title']}" for record in listed)]
+
+
 def render_notes(day, field, tags, per_tag, ranking, selection):
     lines = [f"## Shortlist run {day}", "",
              f"Field {field}; tags {', '.join(tags)}; up to {per_tag} new records per tag.", ""]
     for tag in ranking:
         lines += tag_lines(tag, ranking[tag], selection, per_tag)
     lines += ["### Exclusions", ""]
-    lines += bullet_lines(f"{item.id}: {item.reason}" for item in ranking.exclusions)
-    lines += ["", "### Keyword misses", ""]
-    lines += bullet_lines(f"{record['id']}: {record['title']}" for record in ranking.misses)
+    lines += bullet_lines(f"{item.id}: {item.reason}" for item in selection.exclusions)
+    lines += ["", *miss_lines(ranking.misses)]
     return "\n".join(lines) + "\n"
 
 
@@ -501,7 +552,7 @@ def run_round(args, model, day):
     records = read_candidates(args.candidates)
     attempted = attempted_ids(args.root / "drafts")
     unselected = [record for record in records if not record["shortlist"]]
-    ranking = rank(unselected, args.field, args.tags, model.screen, attempted)
+    ranking = rank(unselected, args.field, args.tags, attempted)
     selection = select(ranking, model, args.per_tag)
     section = render_notes(day, args.field, args.tags, args.per_tag, ranking, selection)
     ensure_secret_free(section, secrets(model.config))
