@@ -229,13 +229,17 @@ class RankTests(unittest.TestCase):
         self.assertEqual(rows, before)
 
 
+def is_eligible(screening):
+    return screening is not None and screening.verdict == ELIGIBLE
+
+
 def selection_after_full_screening(ranked, model, per_tag):
     """The reference: screen every record first, then offer the eligible ones window by window."""
     windows, chosen = [], {tag: [] for tag in ranked}
     for tag, records in ranked.items():
         taken = {record_id for picks in chosen.values() for record_id in picks}
         offered = [record_id for record_id in ids(records) if record_id not in taken
-                   and model.verdict_for(record_id).verdict == ELIGIBLE]
+                   and is_eligible(model.verdict_for(record_id))]
         for start in range(0, len(offered), WINDOW_SIZE):
             places = per_tag - len(chosen[tag])
             if places == 0:
@@ -250,6 +254,7 @@ class ScreeningTests(unittest.TestCase):
     def test_an_excluded_uncertain_or_missing_answer_keeps_a_record_from_the_selection(self):
         model = FakeSelect(suitable=RANKED_WEATHER)
         selection = select(ranked_weather(), model, len(RANKED_WEATHER))
+        self.assertEqual(model.screened, RANKED_WEATHER)
         self.assertEqual(model.calls, [("weather", WEATHER, len(RANKED_WEATHER))])
         self.assertEqual(selection, {"weather": WEATHER})
         self.assertEqual([(item.id, item.reason) for item in selection.exclusions], [
@@ -293,16 +298,15 @@ class ScreeningTests(unittest.TestCase):
         rows = [made_record(record_id, "weather,climate" if record_id in shared else "weather")
                 for record_id in weather]
         rows += [made_record(record_id, "climate") for record_id in climate]
-        dropped = {*weather[::5], *climate[::4]}
-
-        def screen(record_id):
-            return Screening(EXCLUDED if record_id in dropped else ELIGIBLE, "scripted")
-
+        answers = dict.fromkeys(weather + climate, Screening(ELIGIBLE, "scripted"))
+        answers.update(dict.fromkeys(weather[::5] + climate[::4], Screening(EXCLUDED, "scripted")))
+        answers.update(dict.fromkeys(("w07", "w33", "c02"), Screening(UNCERTAIN, "scripted")))
+        answers.update(dict.fromkeys(("w08", "w21", "c07"), None))
         ranked = rank(reversed(rows), "PLA", ["weather", "climate"])
         suitable = {"w03", "w14", "w15", "w31", "w33", "c07", "c21", "w17", "w44"}
         for per_tag in (1, 2, 4, 9):
             with self.subTest(per_tag=per_tag):
-                model = ChoosyModel(suitable, screen=screen)
+                model = ChoosyModel(suitable, screen=answers.get)
                 windows, chosen = selection_after_full_screening(ranked, model, per_tag)
                 self.assertEqual(select(ranked, model, per_tag), chosen)
                 self.assertEqual(model.calls, windows)
@@ -638,7 +642,7 @@ class CliTests(unittest.TestCase):
             "- unscreened: uncertain: unreadable screening answer",
             "6. weapon | CC BY 4.0 | published | 1 keyword hits (storm) | dropped by the screen",
             "Not reached: 0 of 8 ranked records.",
-            "### Keyword misses", "1 in all; the first 1 listed.", "- no-tag: Notes on an unlisted topic",
+            "### Keyword misses", "\n1 in all.\n", "- no-tag: Notes on an unlisted topic",
         ):
             self.assertIn(line, notes)
         self.assertNotIn("Shortfall", notes)
@@ -663,6 +667,23 @@ class CliTests(unittest.TestCase):
         self.assertIn("61 in all; the first 50 listed.", section)
         listed = re.findall(r"^- (\S+): ", section, re.MULTILINE)
         self.assertEqual(listed, ["no-tag", *made_ids("m", 49)])
+
+    def test_the_notes_mention_no_cut_when_every_keyword_miss_is_listed(self):
+        self.add_candidates([made_record(record_id, tags="") for record_id in made_ids("m", 49)])
+        self.run_cli(tags="weather")
+        section = self.notes.read_text().split("### Keyword misses", 1)[1]
+        self.assertIn("\n50 in all.\n", section)
+        self.assertIn("- m48: ", section)
+
+    def test_the_notes_mark_a_record_that_an_earlier_tag_has_taken(self):
+        self.add_candidates([made_record(record_id, "weather,climate") for record_id in ("a00", "a01")])
+        self.run_cli(tags="weather,climate", per_tag="1")
+        weather, climate = self.notes.read_text().split("### climate", 1)
+        summary = "CC BY 4.0 | published | 2 keyword hits (cyclone; storm)"
+        # Weather was offered both and took a00; climate then took a01, which weather had only passed over.
+        self.assertIn(f"1. a00 | {summary}\n2. a01 | {summary}\n", weather)
+        self.assertIn(f"1. a00 | {summary} | taken by weather\n2. a01 | {summary}\n", climate)
+        self.assertIn("- a01: fits tier 2", climate)
 
     def test_a_shortfall_is_reported_not_invented(self):
         status, out, _ = self.run_cli(tags="weather,recovery")

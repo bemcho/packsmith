@@ -5,7 +5,7 @@ import csv
 from dataclasses import dataclass
 from datetime import date
 import io
-from itertools import islice
+from itertools import islice, takewhile
 import json
 from pathlib import Path
 import sys
@@ -131,6 +131,11 @@ class Selection(dict):
         self.unsuitable = unsuitable
         self.reached = reached
         self.exclusions = exclusions
+
+    def taken_before(self, tag):
+        """The records that the tags walked before this one chose, each with its tag."""
+        return {record_id: earlier for earlier in takewhile(lambda walked: walked != tag, self)
+                for record_id in self[earlier]}
 
 
 def is_text(value):
@@ -424,17 +429,22 @@ def ranked_summary(record):
             f"{keyword_hits(record)} keyword hits ({record['keywords']})")
 
 
-def reached_summary(record, dropped):
-    return ranked_summary(record) + (" | dropped by the screen" if record["id"] in dropped else "")
+def reached_summary(record, dropped, taken):
+    summary = ranked_summary(record)
+    if record["id"] in dropped:
+        return f"{summary} | dropped by the screen"
+    if record["id"] in taken:
+        return f"{summary} | taken by {taken[record['id']]}"
+    return summary
 
 
 def tag_lines(tag, ranked, selection, per_tag):
     chosen, reached = selection.choices[tag], selection.reached[tag]
-    dropped = {item.id for item in selection.exclusions}
+    dropped, taken = {item.id for item in selection.exclusions}, selection.taken_before(tag)
     lines = [f"### {tag}", "",
              "Ranked (CC BY/CC0 first, then published, then distinct keyword hits, then id) "
              "and screened in that order:", ""]
-    lines += [f"{number}. {reached_summary(record, dropped)}"
+    lines += [f"{number}. {reached_summary(record, dropped, taken)}"
               for number, record in enumerate(reached, 1)] or ["none"]
     lines += ["", f"Not reached: {len(ranked) - len(reached)} of {len(ranked)} ranked records."]
     lines += ["", "Selected:", ""]
@@ -448,7 +458,8 @@ def tag_lines(tag, ranked, selection, per_tag):
 
 def miss_lines(misses):
     listed = misses[:MISSES_LISTED]
-    return ["### Keyword misses", "", f"{len(misses)} in all; the first {len(listed)} listed.", "",
+    cut = f"; the first {len(listed)} listed" if len(listed) < len(misses) else ""
+    return ["### Keyword misses", "", f"{len(misses)} in all{cut}.", "",
             *bullet_lines(f"{record['id']}: {record['title']}" for record in listed)]
 
 
